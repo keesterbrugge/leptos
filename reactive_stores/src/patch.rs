@@ -58,19 +58,31 @@ fn patch_store_field<F: StoreField>(
     if let Some(mut writer) = field.writer() {
         writer.untrack();
         let mut notify = |path: &StorePath| {
+            // A collection's rows changed before this field did: wake what
+            // iterates the collection first, so a list view drops a removed
+            // row before any reader of this field, the removed row's own
+            // readers among them, runs.
+            notify_structure_changes(field, keys.as_ref());
             field.triggers_for_path_unkeyed(path.clone()).notify();
         };
         patch(&mut writer, &path, &mut notify, keys.as_ref());
     }
 
-    if let Some(keys) = keys {
-        for mut path in keys.take_structure_changes() {
-            // Keyed items track ancestors' `this`. A structure change must
-            // only wake collection readers and readers of ancestor values.
+    notify_structure_changes(field, keys.as_ref());
+}
+
+/// Notifies the collections whose rows a patch added, removed or moved,
+/// recorded by [`patch_keyed_field`], in the order they were recorded.
+fn notify_structure_changes<F: StoreField>(field: &F, keys: Option<&KeyMap>) {
+    let Some(keys) = keys else {
+        return;
+    };
+    for mut path in keys.take_structure_changes() {
+        // Keyed items track ancestors' `this`. A structure change must
+        // only wake collection readers and readers of ancestor values.
+        field.get_trigger(path.clone()).children.notify();
+        while path.pop().is_some() {
             field.get_trigger(path.clone()).children.notify();
-            while path.pop().is_some() {
-                field.get_trigger(path.clone()).children.notify();
-            }
         }
     }
 }
