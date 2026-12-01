@@ -55,24 +55,31 @@ fn patch_store_field<F: StoreField>(
     let path = field.path_unkeyed().into_iter().collect::<StorePath>();
     let keys = field.keys().map(|keys| keys.for_patch());
 
+    let mut notifications = Vec::new();
     if let Some(mut writer) = field.writer() {
         writer.untrack();
         let mut notify = |path: &StorePath| {
-            field.triggers_for_path_unkeyed(path.clone()).notify();
+            // Resolve indices while they still refer to the original rows.
+            notifications.extend(field.triggers_for_path_unkeyed(path.clone()));
         };
         patch(&mut writer, &path, &mut notify, keys.as_ref());
     }
 
     if let Some(keys) = keys {
-        for mut path in keys.take_structure_changes() {
-            // Keyed items track ancestors' `this`. A structure change must
-            // only wake collection readers and readers of ancestor values.
+        let mut changes = keys.take_structure_changes();
+        // Queue each changed list before ancestor or row readers. An enclosing
+        // list can dispose row owners before a nested list is asked to rerun.
+        changes.sort_by_key(StorePath::len);
+        for path in &changes {
             field.get_trigger(path.clone()).children.notify();
+        }
+        for mut path in changes {
             while path.pop().is_some() {
                 field.get_trigger(path.clone()).children.notify();
             }
         }
     }
+    notifications.notify();
 }
 
 impl<Inner, Prev, K, T> KeyedSubfield<Inner, Prev, K, T>
