@@ -778,9 +778,10 @@ impl PatchModel {
                             );
                             if structure_changed {
                                 // the patch notifies the field's `children`
-                                // once it is done: notifying the field in full
-                                // would run every row's readers, removed rows
-                                // included (rows track `this` on all ancestors)
+                                // before the next field it notifies: notifying
+                                // the field in full would run every row's
+                                // readers, removed rows included (rows track
+                                // `this` on all ancestors)
                                 match keys {
                                     Some(keys) => keys.structure_changed(&new_path),
                                     None => notify(&new_path),

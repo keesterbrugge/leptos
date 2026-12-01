@@ -44,6 +44,9 @@ where
             // don't track the writer for the whole store
             writer.untrack();
             let mut notify = |path: &StorePath| {
+                // a keyed field whose rows changed is notified where the
+                // derive met it, before the fields patched after it
+                notify_structure_changes(self, keys.as_ref());
                 self.triggers_for_path_unkeyed(path.to_owned()).notify();
             };
             writer.patch_field(new, &path, &mut notify, keys.as_ref());
@@ -110,6 +113,7 @@ where
             // don't track the writer for the whole store
             writer.untrack();
             let mut notify = |path: &StorePath| {
+                notify_structure_changes(self, keys.as_ref());
                 self.triggers_for_path_unkeyed(path.to_owned()).notify();
             };
             writer.patch_field_keyed(

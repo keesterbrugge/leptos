@@ -551,7 +551,8 @@ impl KeyMap {
 
     /// Records that the rows of the keyed field at `path` were added,
     /// removed or moved by a patch, so that the patch notifies the field's
-    /// `children` once it is done, as [`KeyedSubfield::patch`] does.
+    /// `children`, as [`KeyedSubfield::patch`] does: before the next field
+    /// it notifies, or once it is done.
     ///
     /// Every keyed row tracks `this` on all of its ancestor paths. Notifying
     /// the field in full would run the readers of every row, the rows just
