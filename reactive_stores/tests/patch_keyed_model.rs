@@ -79,6 +79,9 @@ struct Seen {
     iterated: HashMap<(&'static str, u32, &'static str), Vec<u32>>,
     /// readers that ran with their row's key absent, since the last step
     absent: Vec<(Slot, &'static str)>,
+    /// row readers that panicked other than with `VARIANT_GONE`, since the
+    /// last step: classified like `absent`, by what the step did
+    row_panics: Vec<(Slot, &'static str, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +98,19 @@ impl Rec {
             seen.variant_gone += 1;
         } else {
             seen.bad.push(format!("{what} panicked: {text}"));
+        }
+    }
+    /// A row reader's panic. A read through a payload handle of a variant
+    /// that no longer matches reports the field as absent, and `get` on an
+    /// absent field panics with the generic disposed-value message: that
+    /// case is told apart by the step, as an absent read is.
+    fn row_panicked(&self, slot: Slot, kind: &'static str, payload: Box<dyn std::any::Any + Send>) {
+        let text = message(&payload);
+        let mut seen = self.0.lock().unwrap();
+        if text.contains(VARIANT_GONE) {
+            seen.variant_gone += 1;
+        } else {
+            seen.row_panics.push((slot, kind, text));
         }
     }
     fn absent(&self, slot: Slot, kind: &'static str) {
@@ -161,7 +177,7 @@ macro_rules! mount_row {
             Effect::new_sync(move |_| {
                 rec.ran(slot, "narrow");
                 match catch_unwind(AssertUnwindSafe(|| narrow.$field().try_get())) {
-                    Err(p) => rec.panicked(&format!("{slot:?} narrow reader"), p),
+                    Err(p) => rec.row_panicked(slot, "narrow", p),
                     Ok(None) => rec.absent(slot, "narrow"),
                     Ok(Some(value)) => {
                         if let Some(last) = rec.0.lock().unwrap().mounted.get_mut(&slot) {
@@ -182,7 +198,7 @@ macro_rules! mount_row {
                         store.with(|_| ());
                         own.$field().try_get()
                     })) {
-                        Err(p) => rec.panicked(&format!("{slot:?} whole-store reader"), p),
+                        Err(p) => rec.row_panicked(slot, "whole-store", p),
                         Ok(None) => rec.absent(slot, "whole-store"),
                         Ok(Some(_)) => {}
                     }
@@ -198,7 +214,7 @@ macro_rules! mount_row {
                         sibling();
                         own.$field().try_get_untracked()
                     })) {
-                        Err(p) => rec.panicked(&format!("{slot:?} sibling reader"), p),
+                        Err(p) => rec.row_panicked(slot, "sibling", p),
                         Ok(None) => rec.absent(slot, "sibling"),
                         Ok(Some(_)) => {}
                     }
@@ -214,7 +230,7 @@ macro_rules! mount_row {
                         parent();
                         own.$field().try_get_untracked()
                     })) {
-                        Err(p) => rec.panicked(&format!("{slot:?} parent reader"), p),
+                        Err(p) => rec.row_panicked(slot, "parent", p),
                         Ok(None) => rec.absent(slot, "parent"),
                         Ok(Some(_)) => {}
                     }
@@ -703,6 +719,9 @@ where
             for (slot, kind) in std::mem::take(&mut seen.absent) {
                 seen.bad.push(format!("mount: {slot:?} {kind} reader ran with its key absent"));
             }
+            for (slot, kind, text) in std::mem::take(&mut seen.row_panics) {
+                seen.bad.push(format!("mount: {slot:?} {kind} reader panicked: {text}"));
+            }
         }
         let mut model = first.clone();
         let mut loud = Vec::new();
@@ -723,6 +742,20 @@ where
             let want = model.expected();
             {
                 let mut seen = rec.0.lock().unwrap();
+                for (slot, kind, text) in std::mem::take(&mut seen.row_panics) {
+                    let (was, now) = (before.variant_of(&slot), model.variant_of(&slot));
+                    if was.is_some() && now.is_some() && was != now
+                        && text.contains("has already been disposed")
+                    {
+                        // a read of a payload handle of an arm whose variant
+                        // changed, before its arm was dropped: the documented
+                        // case, now reported as absent rather than by the
+                        // projection's panic
+                        seen.variant_gone += 1;
+                    } else {
+                        seen.bad.push(format!("step {step} {op:?}: {slot:?} {kind} reader panicked: {text}"));
+                    }
+                }
                 for (slot, kind) in std::mem::take(&mut seen.absent) {
                     let (was, now) = (before.variant_of(&slot), model.variant_of(&slot));
                     if was.is_some() && now.is_some() && was != now {

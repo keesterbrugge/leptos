@@ -3,8 +3,9 @@
 use any_spawner::Executor;
 use reactive_graph::{
     effect::Effect,
+    graph::untrack,
     owner::Owner,
-    traits::{Get, Set, With},
+    traits::{Get, GetUntracked, Set, With},
 };
 use reactive_stores::{Patch, Store, StoreField, StoreFieldIterator};
 use std::{
@@ -440,4 +441,107 @@ async fn a_variant_switch_disposes_an_old_payload_list_before_it_reads() {
     store.patch(ListScreen::Inactive);
     settle().await;
     assert_eq!(*seen.lock().unwrap(), [Some(1)]);
+}
+
+#[derive(Debug, Clone, PartialEq, Store, Patch)]
+enum TwoScreens {
+    First(List),
+    Second(List),
+}
+
+/// A screen that watches the whole value (not a variant accessor) owns the
+/// arm of the variant it drew. When a patch replaces the variant, the old
+/// arm's list may run before the screen drops the arm: it reads the old
+/// variant's payload as gone (no rows), rather than panicking in the
+/// payload's projection, and no row reader of the old arm runs.
+#[tokio::test]
+async fn a_variant_switch_reads_an_old_payload_list_as_gone() {
+    _ = Executor::init_tokio();
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(TwoScreens::First(list(&[(1, 10), (2, 20)])));
+    let ran_in_old_arm: Arc<Mutex<Vec<String>>> = Default::default();
+    let screens: Arc<Mutex<Vec<bool>>> = Default::default();
+    let arm: Arc<Mutex<Option<Owner>>> = Default::default();
+    {
+        let (ran, screens, arm) = (ran_in_old_arm.clone(), screens.clone(), arm.clone());
+        let parent = owner.clone();
+        Effect::new_sync(move |_| {
+            let first = store.with(|v| matches!(v, TwoScreens::First(_)));
+            screens.lock().unwrap().push(first);
+            if let Some(old) = arm.lock().unwrap().take() {
+                old.cleanup();
+            }
+            if !first {
+                return;
+            }
+            let new_arm = parent.child();
+            let ran = ran.clone();
+            new_arm.with(|| {
+                let lines = untrack(|| store.first_0()).unwrap().rows();
+                let rows_owners: Arc<Mutex<HashMap<u32, Owner>>> = Default::default();
+                let row_parent = Owner::current().unwrap();
+                Effect::new_sync(move |prev: Option<()>| {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        lines.into_iter().map(|row| row.id().get_untracked()).collect::<Vec<_>>()
+                    }));
+                    if prev.is_some() {
+                        match &outcome {
+                            Ok(ids) if ids.is_empty() => {}
+                            _ => ran.lock().unwrap().push(format!("list {:?}", outcome.as_ref().ok())),
+                        }
+                    }
+                    let Ok(ids) = outcome else { return };
+                    let mut owners = rows_owners.lock().unwrap();
+                    for id in ids {
+                        if owners.contains_key(&id) {
+                            continue;
+                        }
+                        let row_owner = row_parent.child();
+                        let row = lines.at_key(id);
+                        let ran = ran.clone();
+                        row_owner.with(|| {
+                            Effect::new_sync(move |prev: Option<()>| {
+                                store.with(|_| ());
+                                let text = row.text().try_get();
+                                if prev.is_some() {
+                                    ran.lock().unwrap().push(format!("row {id} {text:?}"));
+                                }
+                            });
+                        });
+                        owners.insert(id, row_owner);
+                    }
+                });
+            });
+            *arm.lock().unwrap() = Some(new_arm);
+        });
+    }
+    settle().await;
+    assert_eq!(*screens.lock().unwrap(), [true]);
+
+    store.patch(TwoScreens::Second(list(&[(3, 30)])));
+    settle().await;
+
+    assert_eq!(*screens.lock().unwrap(), [true, false]);
+    assert!(
+        ran_in_old_arm.lock().unwrap().is_empty(),
+        "ran inside the old arm after the variant changed: {:?}",
+        ran_in_old_arm.lock().unwrap()
+    );
+}
+
+/// A handle to a variant's payload, taken while the variant matched, reads
+/// as absent once the variant changed, and so do the fields below it.
+#[test]
+fn an_old_variant_payload_handle_reads_as_absent() {
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(TwoScreens::First(list(&[(1, 10)])));
+    let payload = store.first_0().unwrap();
+    let rows = payload.rows();
+    store.patch(TwoScreens::Second(list(&[(2, 20)])));
+    assert!(payload.reader().is_none());
+    assert!(payload.note().try_get().is_none());
+    assert_eq!(rows.into_iter().count(), 0);
+    assert!(rows.at_key(1).text().try_get().is_none());
 }
