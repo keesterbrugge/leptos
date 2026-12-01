@@ -261,10 +261,9 @@ where
 
     #[track_caller]
     fn iter_unkeyed(self) -> StoreFieldIter<Inner, Prev> {
-        // reactively track changes to this field
-        let trigger = self.get_trigger(self.path().into_iter().collect());
-        trigger.this.track();
-        trigger.children.track();
+        // reactively track changes to this field, and direct writes to its
+        // ancestors (a `set` of the whole store), as every other read does
+        self.track_field();
 
         // get the current length of the field by accessing slice
         let len = self.reader().map(|n| n.len()).unwrap_or(0);
