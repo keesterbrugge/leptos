@@ -34,7 +34,7 @@ tokio = { features = [
 ], workspace = true, default-features = true }
 tokio-test = { workspace = true, default-features = true }
 any_spawner = { workspace = true, features = ["futures-executor", "tokio"] }
-reactive_graph = { workspace = true, features = ["effects"] }
+reactive_graph = { version = "0.3.0-rc1", features = ["effects"] }
 leptos = { path = "../leptos", features = ["csr"] }
 
 [lints.rust]
