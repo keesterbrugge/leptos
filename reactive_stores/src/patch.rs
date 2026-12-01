@@ -44,9 +44,47 @@ where
             // don't track the writer for the whole store
             writer.untrack();
             let mut notify = |path: &StorePath| {
+                // a keyed field whose rows changed is notified where the
+                // derive met it, before the fields patched after it
+                notify_structure_changes(self, keys.as_ref());
                 self.triggers_for_path_unkeyed(path.to_owned()).notify();
             };
             writer.patch_field(new, &path, &mut notify, keys.as_ref());
+        }
+
+        notify_structure_changes(self, keys.as_ref());
+    }
+}
+
+/// Notifies `children` (not `this`) at `path` and at each of its ancestors:
+/// the rows of a keyed field at `path` were added, removed or moved. Keyed
+/// rows track `this` on all ancestor paths, so they are not notified; what
+/// iterates the field tracks its `children`, and is.
+fn notify_structure_changed<S>(field: &S, path: StorePath)
+where
+    S: StoreField,
+{
+    field.get_trigger_unkeyed(path.clone()).children.notify();
+
+    let mut ancestor_path = path;
+    while !ancestor_path.is_empty() {
+        ancestor_path.pop();
+        field
+            .get_trigger_unkeyed(ancestor_path.clone())
+            .children
+            .notify();
+    }
+}
+
+/// Notifies each keyed field whose structure a patch changed below `field`
+/// (recorded through [`KeyMap::structure_changed`] by the derived `Patch`).
+fn notify_structure_changes<S>(field: &S, keys: Option<&KeyMap>)
+where
+    S: StoreField,
+{
+    if let Some(keys) = keys {
+        for path in keys.take_structure_changes() {
+            notify_structure_changed(field, path);
         }
     }
 }
@@ -75,6 +113,7 @@ where
             // don't track the writer for the whole store
             writer.untrack();
             let mut notify = |path: &StorePath| {
+                notify_structure_changes(self, keys.as_ref());
                 self.triggers_for_path_unkeyed(path.to_owned()).notify();
             };
             writer.patch_field_keyed(
@@ -92,17 +131,12 @@ where
             // Only notify `children` (not `this`) at the collection path, so that
             // individual keyed items — which track `this` on all ancestor paths —
             // are not spuriously notified when only the collection order has changed.
-            let trigger = self.get_trigger_unkeyed(path.clone());
-            trigger.children.notify();
-
-            let mut ancestor_path = path;
-            while !ancestor_path.is_empty() {
-                ancestor_path.pop();
-                let inner = self.get_trigger_unkeyed(ancestor_path.clone());
-                inner.children.notify();
-            }
+            notify_structure_changed(self, path);
         }
 
+        // before the keys are updated: the paths recorded below this field
+        // hold the indices its rows had before this patch
+        notify_structure_changes(self, keys.as_ref());
         self.update_keys();
     }
 }
