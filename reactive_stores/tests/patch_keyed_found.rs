@@ -369,3 +369,75 @@ fn a_list_read_through_an_absent_key_leaves_sibling_rows_alone() {
     store.groups().at_key(2).rows().patch(vec![Row { id: 1, text: 1 }]);
     assert_eq!(store.groups().at_key(2).rows().into_iter().count(), 1);
 }
+
+#[tokio::test]
+async fn an_initially_absent_key_wakes_its_reader_on_insertion() {
+    _ = Executor::init_tokio();
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(list(&[]));
+    let field = store.rows().at_key(7).text();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    Effect::new_sync({
+        let seen = seen.clone();
+        move |_| seen.lock().unwrap().push(field.try_get())
+    });
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [None]);
+
+    store.patch(list(&[(7, 42)]));
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [None, Some(42)]);
+
+    store.patch(list(&[(7, 42), (8, 100)]));
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [None, Some(42)]);
+
+    store.patch(list(&[(7, 43), (8, 100)]));
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [None, Some(42), Some(43)]);
+}
+
+#[derive(Store, Patch)]
+enum ListScreen {
+    Active(List),
+    Inactive,
+}
+
+#[tokio::test]
+async fn a_variant_switch_disposes_an_old_payload_list_before_it_reads() {
+    _ = Executor::init_tokio();
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(ListScreen::Active(list(&[(1, 10)])));
+    let arm = owner.child();
+    Effect::new_sync({
+        let arm = arm.clone();
+        move |_| {
+            if !store.active() {
+                arm.cleanup();
+            }
+        }
+    });
+    settle().await;
+
+    let rows = store.active_0().unwrap().rows();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    arm.with(|| {
+        let seen = seen.clone();
+        Effect::new_sync(move |_| {
+            // Report a panic via the assertion, even if the executor catches it.
+            let count =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rows.into_iter().count()
+                }));
+            seen.lock().unwrap().push(count.ok());
+        });
+    });
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [Some(1)]);
+
+    store.patch(ListScreen::Inactive);
+    settle().await;
+    assert_eq!(*seen.lock().unwrap(), [Some(1)]);
+}

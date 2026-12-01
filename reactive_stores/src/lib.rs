@@ -327,13 +327,13 @@ impl TriggerMap {
 
 /// Manages the keys for a keyed field, including the ability to remove and reuse keys.
 pub struct FieldKeys<K> {
-    spare_keys: Vec<StorePathSegment>,
     current_key: usize,
     keys: FxHashMap<K, (StorePathSegment, usize)>,
     /// Keys that left, with the segment they held, until that segment is
     /// given to another key. A key that comes back takes its own segment
     /// again, so a handle still subscribed under it is woken.
-    departed: FxHashMap<K, StorePathSegment>,
+    departed:
+        indexmap::IndexMap<K, StorePathSegment, rustc_hash::FxBuildHasher>,
     /// Indices, in the latest update, of keys added to the field: a key
     /// that came back (to its own segment), or a new one (on a fresh or a
     /// recycled segment).
@@ -356,7 +356,6 @@ where
         }
 
         Self {
-            spare_keys: Vec::new(),
             current_key: keys.len().saturating_sub(1),
             keys,
             departed: Default::default(),
@@ -382,18 +381,13 @@ where
     }
 
     fn next_key(&mut self) -> StorePathSegment {
-        match self.spare_keys.pop() {
-            Some(segment) => {
-                // the segment goes to another key: its departed owner can
-                // no longer reclaim it
-                self.departed.retain(|_, held| *held != segment);
-                segment
-            }
-            None => {
+        self.departed.pop().map_or_else(
+            || {
                 self.current_key += 1;
                 self.current_key.into()
-            }
-        }
+            },
+            |(_, segment)| segment,
+        )
     }
 
     fn update(
@@ -416,7 +410,6 @@ where
                     self.keys.insert(key, entry);
                 }
                 None => {
-                    self.spare_keys.push(entry.0);
                     self.departed.insert(key, entry.0);
                 }
             }
@@ -429,8 +422,7 @@ where
         for (key, idx) in new_keys {
             if let Some((segment, idx)) = self.keys.get(&key) {
                 index_keys.push((*idx, *segment));
-            } else if let Some(segment) = self.departed.remove(&key) {
-                self.spare_keys.retain(|spare| *spare != segment);
+            } else if let Some(segment) = self.departed.swap_remove(&key) {
                 self.keys.insert(key, (segment, idx));
                 index_keys.push((idx, segment));
                 self.added.push(idx);
@@ -454,7 +446,6 @@ where
 impl<K> Default for FieldKeys<K> {
     fn default() -> Self {
         Self {
-            spare_keys: Default::default(),
             current_key: Default::default(),
             keys: Default::default(),
             departed: Default::default(),
@@ -473,7 +464,7 @@ pub struct KeyMap(
     /// Map index -> key
     Map<(StorePath, usize), StorePathSegment>,
     // Present only on the handle passed through a single patch.
-    Option<Arc<Mutex<Vec<StorePath>>>>,
+    Option<Arc<Mutex<Vec<patch::PatchNotification>>>>,
 );
 
 impl KeyMap {
@@ -593,15 +584,18 @@ impl KeyMap {
         )
     }
 
-    fn record_structure_change(&self, path: StorePath) -> bool {
+    fn record_patch_notification(
+        &self,
+        notification: patch::PatchNotification,
+    ) -> bool {
         let Some(changes) = &self.2 else {
             return false;
         };
-        changes.lock().or_poisoned().push(path);
+        changes.lock().or_poisoned().push(notification);
         true
     }
 
-    fn take_structure_changes(&self) -> Vec<StorePath> {
+    fn take_patch_notifications(&self) -> Vec<patch::PatchNotification> {
         self.2
             .as_ref()
             .map(|changes| std::mem::take(&mut *changes.lock().or_poisoned()))
@@ -645,7 +639,10 @@ impl KeyMap {
 
     /// The paths of keyed fields at or below `prefix` that have keys,
     /// outermost first.
-    pub(crate) fn keyed_paths_under(&self, prefix: &StorePath) -> Vec<StorePath> {
+    pub(crate) fn keyed_paths_under(
+        &self,
+        prefix: &StorePath,
+    ) -> Vec<StorePath> {
         let mut paths: Vec<StorePath> = self
             .0
             .read()

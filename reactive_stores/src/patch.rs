@@ -1,10 +1,10 @@
 use crate::{
     KeyMap, KeyedAccess, KeyedIterable, KeyedSubfield, StoreField,
-    path::StorePath,
+    path::{StorePath, StorePathSegment},
 };
 use indexmap::IndexMap;
 use itertools::{EitherOrBoth, Itertools};
-use reactive_graph::traits::{Notify, UntrackableGuard};
+use reactive_graph::traits::{Notify, Track, UntrackableGuard};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -43,6 +43,34 @@ where
     }
 }
 
+// Reserved path segment for subscriptions to an enum variant match.
+const VARIANT_MATCH: StorePathSegment = StorePathSegment(usize::MAX - 1);
+
+/// Tracks a variant accessor's match while preserving normal field tracking.
+#[doc(hidden)]
+pub fn track_variant(field: &impl StoreField) {
+    field.track_field();
+    let mut path: StorePath = field.path().into_iter().collect();
+    path.push(VARIANT_MATCH);
+    field.get_trigger(path).this.track();
+}
+
+pub(crate) enum PatchNotification {
+    Structure(StorePath),
+    ReplacedVariant(StorePath),
+    InsertedKey(StorePath),
+}
+
+impl PatchNotification {
+    fn path(&self) -> &StorePath {
+        match self {
+            Self::Structure(path)
+            | Self::ReplacedVariant(path)
+            | Self::InsertedKey(path) => path,
+        }
+    }
+}
+
 fn patch_store_field<F: StoreField>(
     field: &F,
     patch: impl FnOnce(
@@ -66,16 +94,35 @@ fn patch_store_field<F: StoreField>(
     }
 
     if let Some(keys) = keys {
-        let mut changes = keys.take_structure_changes();
-        // Queue each changed list before ancestor or row readers. An enclosing
-        // list can dispose row owners before a nested list is asked to rerun.
-        changes.sort_by_key(StorePath::len);
-        for path in &changes {
-            field.get_trigger(path.clone()).children.notify();
+        let mut changes = keys.take_patch_notifications();
+        // An outer list or variant watcher can dispose owners below it.
+        // Queue those readers before touching a descendant's triggers.
+        changes.sort_by_key(|change| change.path().len());
+        for change in &changes {
+            match change {
+                PatchNotification::Structure(path) => {
+                    field.get_trigger(path.clone()).children.notify();
+                }
+                PatchNotification::ReplacedVariant(path) => {
+                    let mut matcher = path.clone();
+                    matcher.push(VARIANT_MATCH);
+                    field.get_trigger(matcher).this.notify();
+                }
+                PatchNotification::InsertedKey(_) => {}
+            }
         }
-        for mut path in changes {
-            while path.pop().is_some() {
-                field.get_trigger(path.clone()).children.notify();
+        for change in changes {
+            match change {
+                PatchNotification::Structure(mut path) => {
+                    while path.pop().is_some() {
+                        field.get_trigger(path.clone()).children.notify();
+                    }
+                }
+                PatchNotification::InsertedKey(mut path) => {
+                    path.push(crate::keyed::ABSENT_KEY);
+                    field.get_trigger(path).this.notify();
+                }
+                PatchNotification::ReplacedVariant(_) => {}
             }
         }
     }
@@ -139,6 +186,13 @@ pub fn patch_keyed_field<K, T>(
         let added = keys.refresh_existing_keys(&keyed_path, || {
             (&*value).into_iter().map(key_fn).collect()
         });
+        if !added.is_empty() {
+            // A reader of an absent key tracks the sentinel until it resolves
+            // to a real row. A notification at the new row cannot wake it.
+            keys.record_patch_notification(PatchNotification::InsertedKey(
+                keyed_path.clone(),
+            ));
+        }
         // An added row's segment may have been held before: by the same key
         // (it left in an earlier patch and came back), or by another one
         // (a recycled segment). A handle still subscribed there, its view
@@ -148,10 +202,14 @@ pub fn patch_keyed_field<K, T>(
             let mut row_path = path.clone();
             row_path.push(index);
             // its own keyed fields may hold other rows than when it left
-            announce_structure_below(&row_path, Some(keys));
+            announce_structure_below(&keys.resolve_path(&row_path), keys);
             notify(&row_path);
         }
-        if structure_changed && keys.record_structure_change(keyed_path) {
+        if structure_changed
+            && keys.record_patch_notification(PatchNotification::Structure(
+                keyed_path,
+            ))
+        {
             return;
         }
     }
@@ -164,27 +222,28 @@ pub fn patch_keyed_field<K, T>(
 
 /// Notifies a value at `path` that a patch replaced whole (an enum whose
 /// variant changed), for the `Patch` derive. The keyed fields below it may
-/// have gained, lost or moved every row: their structure is announced
-/// first, as for a keyed field patched in place.
+/// have gained, lost or moved every row. Wake the variant watcher before
+/// those fields so it can dispose the old arm.
 #[doc(hidden)]
 pub fn patch_replaced(
     path: &StorePath,
     notify: &mut dyn FnMut(&StorePath),
     keys: Option<&KeyMap>,
 ) {
-    announce_structure_below(path, keys);
+    if let Some(keys) = keys {
+        let keyed = keys.resolve_path(path);
+        keys.record_patch_notification(PatchNotification::ReplacedVariant(
+            keyed.clone(),
+        ));
+        announce_structure_below(&keyed, keys);
+    }
     notify(path);
 }
 
-/// Records a structure change for every keyed field at or below the
-/// unkeyed `path` that has keys.
-fn announce_structure_below(path: &StorePath, keys: Option<&KeyMap>) {
-    let Some(keys) = keys else {
-        return;
-    };
-    let keyed = keys.resolve_path(path);
-    for below in keys.keyed_paths_under(&keyed) {
-        keys.record_structure_change(below);
+/// Records a structure change for keyed fields at or below a stable path.
+fn announce_structure_below(path: &StorePath, keys: &KeyMap) {
+    for below in keys.keyed_paths_under(path) {
+        keys.record_patch_notification(PatchNotification::Structure(below));
     }
 }
 

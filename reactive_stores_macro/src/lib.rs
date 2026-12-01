@@ -487,7 +487,7 @@ fn variant_to_tokens(
             fn #method(self) -> bool {
                 match #library_path::StoreField::reader(&self) {
                     Some(reader) => {
-                        #library_path::StoreField::track_field(&self);
+                        #library_path::track_variant(&self);
                         matches!(&*reader, #variant_pattern)
                     }
                     None => false,
@@ -561,7 +561,7 @@ fn variant_to_tokens(
         tokens.extend(if include_body {
             quote! {
                 #signature {
-                    #library_path::StoreField::track_field(&self);
+                    #library_path::track_variant(&self);
                     let matches = #library_path::StoreField::reader(&self)
                         .is_some_and(|reader| matches!(&*reader, #variant_pattern));
                     matches.then(|| #constructor)

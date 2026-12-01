@@ -137,7 +137,7 @@ impl<K: Hash + Eq, V> KeyedAccess<K> for std::collections::HashMap<K, V> {
 
 /// The path segment of a row whose key is not in its collection. No row
 /// has it: what is read below such a row cannot reach a sibling row's path.
-const ABSENT_KEY: StorePathSegment = StorePathSegment(usize::MAX);
+pub(crate) const ABSENT_KEY: StorePathSegment = StorePathSegment(usize::MAX);
 
 /// Provides access to a subfield that contains some kind of keyed collection.
 #[derive(Debug)]
