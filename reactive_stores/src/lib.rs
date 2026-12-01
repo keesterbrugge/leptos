@@ -330,6 +330,14 @@ pub struct FieldKeys<K> {
     spare_keys: Vec<StorePathSegment>,
     current_key: usize,
     keys: FxHashMap<K, (StorePathSegment, usize)>,
+    /// Keys that left, with the segment they held, until that segment is
+    /// given to another key. A key that comes back takes its own segment
+    /// again, so a handle still subscribed under it is woken.
+    departed: FxHashMap<K, StorePathSegment>,
+    /// Indices, in the latest update, of keys added to the field: a key
+    /// that came back (to its own segment), or a new one (on a fresh or a
+    /// recycled segment).
+    added: Vec<usize>,
 }
 
 impl<K> FieldKeys<K>
@@ -351,6 +359,8 @@ where
             spare_keys: Vec::new(),
             current_key: keys.len().saturating_sub(1),
             keys,
+            departed: Default::default(),
+            added: Vec::new(),
         }
     }
 }
@@ -372,10 +382,18 @@ where
     }
 
     fn next_key(&mut self) -> StorePathSegment {
-        self.spare_keys.pop().unwrap_or_else(|| {
-            self.current_key += 1;
-            self.current_key.into()
-        })
+        match self.spare_keys.pop() {
+            Some(segment) => {
+                // the segment goes to another key: its departed owner can
+                // no longer reclaim it
+                self.departed.retain(|_, held| *held != segment);
+                segment
+            }
+            None => {
+                self.current_key += 1;
+                self.current_key.into()
+            }
+        }
     }
 
     fn update(
@@ -390,28 +408,43 @@ where
 
         let mut index_keys = Vec::with_capacity(new_keys.len());
 
-        // remove old keys and recycle the slots
-        self.keys.retain(|key, old_entry| match new_keys.get(key) {
-            Some(idx) => {
-                old_entry.1 = *idx;
-                true
-            }
-            None => {
-                self.spare_keys.push(old_entry.0);
-                false
-            }
-        });
-
-        // add new keys
-        for (key, idx) in new_keys {
-            match self.keys.get(&key) {
-                Some((segment, idx)) => index_keys.push((*idx, *segment)),
+        // remove old keys and recycle the slots, remembering whose they were
+        for (key, mut entry) in std::mem::take(&mut self.keys) {
+            match new_keys.get(&key) {
+                Some(idx) => {
+                    entry.1 = *idx;
+                    self.keys.insert(key, entry);
+                }
                 None => {
-                    let path = self.next_key();
-                    self.keys.insert(key, (path, idx));
-                    index_keys.push((idx, path));
+                    self.spare_keys.push(entry.0);
+                    self.departed.insert(key, entry.0);
                 }
             }
+        }
+
+        // keys that come back take their own segment first, so that a
+        // recycled segment never goes to another key before them
+        self.added.clear();
+        let mut fresh = Vec::new();
+        for (key, idx) in new_keys {
+            if let Some((segment, idx)) = self.keys.get(&key) {
+                index_keys.push((*idx, *segment));
+            } else if let Some(segment) = self.departed.remove(&key) {
+                self.spare_keys.retain(|spare| *spare != segment);
+                self.keys.insert(key, (segment, idx));
+                index_keys.push((idx, segment));
+                self.added.push(idx);
+            } else {
+                fresh.push((key, idx));
+            }
+        }
+
+        // add new keys
+        for (key, idx) in fresh {
+            let path = self.next_key();
+            self.keys.insert(key, (path, idx));
+            index_keys.push((idx, path));
+            self.added.push(idx);
         }
 
         index_keys
@@ -424,6 +457,8 @@ impl<K> Default for FieldKeys<K> {
             spare_keys: Default::default(),
             current_key: Default::default(),
             keys: Default::default(),
+            departed: Default::default(),
+            added: Default::default(),
         }
     }
 }
@@ -573,15 +608,18 @@ impl KeyMap {
             .unwrap_or_default()
     }
 
+    /// Refreshes the keys of the keyed field at `path`, if any were
+    /// created; returns the indices of the keys added.
     fn refresh_existing_keys<K>(
         &self,
         path: &StorePath,
         latest: impl FnOnce() -> Vec<K>,
-    ) where
+    ) -> Vec<usize>
+    where
         K: Debug + Hash + PartialEq + Eq + Send + Sync + 'static,
     {
         if !self.0.read().or_poisoned().contains_key(path) {
-            return;
+            return Vec::new();
         }
         let latest = latest();
         let mut fields = self.0.write().or_poisoned();
@@ -589,11 +627,12 @@ impl KeyMap {
             .get_mut(path)
             .and_then(|keys| keys.downcast_mut::<FieldKeys<K>>())
         else {
-            return;
+            return Vec::new();
         };
 
         let old_len = keys.keys.len();
         let indices = keys.update(latest);
+        let added = std::mem::take(&mut keys.added);
         let mut reverse = self.1.write().or_poisoned();
         for index in indices.len()..old_len {
             reverse.remove(&(path.clone(), index));
@@ -601,6 +640,22 @@ impl KeyMap {
         for (index, segment) in indices {
             reverse.insert((path.clone(), index), segment);
         }
+        added
+    }
+
+    /// The paths of keyed fields at or below `prefix` that have keys,
+    /// outermost first.
+    pub(crate) fn keyed_paths_under(&self, prefix: &StorePath) -> Vec<StorePath> {
+        let mut paths: Vec<StorePath> = self
+            .0
+            .read()
+            .or_poisoned()
+            .keys()
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect();
+        paths.sort_by_key(StorePath::len);
+        paths
     }
 
     #[track_caller]

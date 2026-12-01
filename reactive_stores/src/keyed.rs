@@ -135,6 +135,10 @@ impl<K: Hash + Eq, V> KeyedAccess<K> for std::collections::HashMap<K, V> {
     }
 }
 
+/// The path segment of a row whose key is not in its collection. No row
+/// has it: what is read below such a row cannot reach a sibling row's path.
+const ABSENT_KEY: StorePathSegment = StorePathSegment(usize::MAX);
+
 /// Provides access to a subfield that contains some kind of keyed collection.
 #[derive(Debug)]
 pub struct KeyedSubfield<Inner, Prev, K, T>
@@ -699,6 +703,9 @@ where
     >;
 
     fn path(&self) -> impl IntoIterator<Item = StorePathSegment> {
+        // a write of an ancestor (a whole `set`) leaves the cached keys
+        // behind: refresh them first, as a read does
+        _ = self.resolve_index();
         let inner = self.inner.path().into_iter().collect::<StorePath>();
         let keys = self
             .inner
@@ -711,26 +718,23 @@ where
                 || self.inner.latest_keys(),
             )
             .flatten()
-            .map(|(path, _)| path);
-        inner.into_iter().chain(this)
+            .map(|(path, _)| path)
+            // an absent key still takes a segment of its own: without one,
+            // a field below it would share its path with a sibling row
+            .unwrap_or(ABSENT_KEY);
+        inner.into_iter().chain(iter::once(this))
     }
 
     fn path_unkeyed(&self) -> impl IntoIterator<Item = StorePathSegment> {
         let inner =
             self.inner.path_unkeyed().into_iter().collect::<StorePath>();
-        let keys = self
-            .inner
-            .keys()
-            .expect("using keys on a store with no keys");
-        let this = keys
-            .with_field_keys(
-                inner.clone(),
-                |keys| (keys.get(&self.key), vec![]),
-                || self.inner.latest_keys(),
-            )
-            .flatten()
-            .map(|(_, idx)| StorePathSegment(idx));
-        inner.into_iter().chain(this)
+        // the row's current index, from keys refreshed if they are stale
+        // (the key map is addressed by the keyed path, not this one)
+        let this = self
+            .resolve_index()
+            .map(StorePathSegment)
+            .unwrap_or(ABSENT_KEY);
+        inner.into_iter().chain(iter::once(this))
     }
 
     fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {

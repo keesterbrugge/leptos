@@ -136,9 +136,21 @@ pub fn patch_keyed_field<K, T>(
 
     if let Some((keys, keyed_path)) = keys.zip(keyed_path) {
         // A map can change its iteration order even with the same keys.
-        keys.refresh_existing_keys(&keyed_path, || {
+        let added = keys.refresh_existing_keys(&keyed_path, || {
             (&*value).into_iter().map(key_fn).collect()
         });
+        // An added row's segment may have been held before: by the same key
+        // (it left in an earlier patch and came back), or by another one
+        // (a recycled segment). A handle still subscribed there, its view
+        // not run since, would miss the row's new value, so an added row is
+        // notified as changed. On a fresh segment nothing is subscribed.
+        for index in added {
+            let mut row_path = path.clone();
+            row_path.push(index);
+            // its own keyed fields may hold other rows than when it left
+            announce_structure_below(&row_path, Some(keys));
+            notify(&row_path);
+        }
         if structure_changed && keys.record_structure_change(keyed_path) {
             return;
         }
@@ -147,6 +159,32 @@ pub fn patch_keyed_field<K, T>(
     if structure_changed {
         // PatchField can also be invoked directly with a plain callback.
         notify(path);
+    }
+}
+
+/// Notifies a value at `path` that a patch replaced whole (an enum whose
+/// variant changed), for the `Patch` derive. The keyed fields below it may
+/// have gained, lost or moved every row: their structure is announced
+/// first, as for a keyed field patched in place.
+#[doc(hidden)]
+pub fn patch_replaced(
+    path: &StorePath,
+    notify: &mut dyn FnMut(&StorePath),
+    keys: Option<&KeyMap>,
+) {
+    announce_structure_below(path, keys);
+    notify(path);
+}
+
+/// Records a structure change for every keyed field at or below the
+/// unkeyed `path` that has keys.
+fn announce_structure_below(path: &StorePath, keys: Option<&KeyMap>) {
+    let Some(keys) = keys else {
+        return;
+    };
+    let keyed = keys.resolve_path(path);
+    for below in keys.keyed_paths_under(&keyed) {
+        keys.record_structure_change(below);
     }
 }
 

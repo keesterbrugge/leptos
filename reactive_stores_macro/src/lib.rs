@@ -777,10 +777,11 @@ impl PatchModel {
                         #(#arms)*
                         // discriminant changed: replace the whole value and
                         // notify the enum's own path, which wakes subscribers of
-                        // every variant accessor (they track `this` on this path).
+                        // every variant accessor (they track `this` on this path);
+                        // keyed fields below it lost or gained every row.
                         (this, new) => {
                             *this = new;
-                            notify(path);
+                            #library_path::patch_replaced(path, notify, keys);
                         }
                     }
                 }
