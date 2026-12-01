@@ -37,16 +37,52 @@ where
     type Value = T::Value;
 
     fn patch(&self, new: Self::Value) {
-        let path = self.path_unkeyed().into_iter().collect::<StorePath>();
-        let keys = self.keys();
+        patch_store_field(self, |value, path, notify, keys| {
+            value.patch_field(new, path, notify, keys);
+        });
+    }
+}
 
-        if let Some(mut writer) = self.writer() {
-            // don't track the writer for the whole store
-            writer.untrack();
-            let mut notify = |path: &StorePath| {
-                self.triggers_for_path_unkeyed(path.to_owned()).notify();
-            };
-            writer.patch_field(new, &path, &mut notify, keys.as_ref());
+fn patch_store_field<F: StoreField>(
+    field: &F,
+    patch: impl FnOnce(
+        &mut F::Value,
+        &StorePath,
+        &mut dyn FnMut(&StorePath),
+        Option<&KeyMap>,
+    ),
+) {
+    let path = field.path_unkeyed().into_iter().collect::<StorePath>();
+    let keys = field.keys().map(|keys| keys.for_patch());
+
+    if let Some(mut writer) = field.writer() {
+        writer.untrack();
+        let mut notify = |path: &StorePath| {
+            // A collection's rows changed before this field did: wake what
+            // iterates the collection first, so a list view drops a removed
+            // row before any reader of this field, the removed row's own
+            // readers among them, runs.
+            notify_structure_changes(field, keys.as_ref());
+            field.triggers_for_path_unkeyed(path.clone()).notify();
+        };
+        patch(&mut writer, &path, &mut notify, keys.as_ref());
+    }
+
+    notify_structure_changes(field, keys.as_ref());
+}
+
+/// Notifies the collections whose rows a patch added, removed or moved,
+/// recorded by [`patch_keyed_field`], in the order they were recorded.
+fn notify_structure_changes<F: StoreField>(field: &F, keys: Option<&KeyMap>) {
+    let Some(keys) = keys else {
+        return;
+    };
+    for mut path in keys.take_structure_changes() {
+        // Keyed items track ancestors' `this`. A structure change must
+        // only wake collection readers and readers of ancestor values.
+        field.get_trigger(path.clone()).children.notify();
+        while path.pop().is_some() {
+            field.get_trigger(path.clone()).children.notify();
         }
     }
 }
@@ -57,7 +93,6 @@ where
     T: KeyedIterable,
     for<'a> &'a T: IntoIterator<Item = <T as KeyedIterable>::IterItem<'a>>,
     Self: StoreField<Value = T>,
-    <Self as StoreField>::Value: PatchFieldKeyed<K>,
     Inner: StoreField<Value = Prev>,
     T: PatchFieldKeyed<K>,
     K: Clone + Debug + Send + Sync + PartialEq + Eq + Hash + 'static,
@@ -68,42 +103,55 @@ where
     /// It is used in the same way as the [`Patch`] trait, but uses a keyed data diff for
     /// data structures that implement [`PatchFieldKeyed`].
     pub fn patch(&self, new: T) {
-        let path = self.path_unkeyed().into_iter().collect::<StorePath>();
-        let keys = self.keys();
+        patch_store_field(self, |value, path, notify, keys| {
+            patch_keyed_field(value, new, path, notify, keys, self.key_fn);
+        });
+    }
+}
 
-        let structure_changed = if let Some(mut writer) = self.writer() {
-            // don't track the writer for the whole store
-            writer.untrack();
-            let mut notify = |path: &StorePath| {
-                self.triggers_for_path_unkeyed(path.to_owned()).notify();
-            };
-            writer.patch_field_keyed(
-                new,
-                &mut notify,
-                keys.as_ref(),
-                self.key_fn,
-                |key| self.path_at_key(&path, key),
-            )
-        } else {
-            false
-        };
+/// Patches a keyed field for the `Patch` derive.
+#[doc(hidden)]
+pub fn patch_keyed_field<K, T>(
+    value: &mut T,
+    new: T,
+    path: &StorePath,
+    notify: &mut dyn FnMut(&StorePath),
+    keys: Option<&KeyMap>,
+    key_fn: impl Fn(<&T as IntoIterator>::Item) -> K,
+) where
+    T: PatchFieldKeyed<K>,
+    for<'a> &'a T: IntoIterator,
+    K: Clone + Debug + Send + Sync + PartialEq + Eq + Hash + 'static,
+{
+    // The key map is addressed by stable segments, while patch callbacks
+    // address rows by their indices in the old value.
+    let keyed_path = keys.map(|keys| keys.resolve_path(path));
+    let structure_changed =
+        value.patch_field_keyed(new, notify, keys, &key_fn, |key| {
+            let index = keys?
+                .with_existing_field_keys(keyed_path.as_ref()?, |keys| {
+                    keys.get(key)
+                })
+                .flatten()?
+                .1;
+            let mut row_path = path.clone();
+            row_path.push(index);
+            Some(row_path)
+        });
 
-        if structure_changed {
-            // Only notify `children` (not `this`) at the collection path, so that
-            // individual keyed items — which track `this` on all ancestor paths —
-            // are not spuriously notified when only the collection order has changed.
-            let trigger = self.get_trigger_unkeyed(path.clone());
-            trigger.children.notify();
-
-            let mut ancestor_path = path;
-            while !ancestor_path.is_empty() {
-                ancestor_path.pop();
-                let inner = self.get_trigger_unkeyed(ancestor_path.clone());
-                inner.children.notify();
-            }
+    if let Some((keys, keyed_path)) = keys.zip(keyed_path) {
+        // A map can change its iteration order even with the same keys.
+        keys.refresh_existing_keys(&keyed_path, || {
+            (&*value).into_iter().map(key_fn).collect()
+        });
+        if structure_changed && keys.record_structure_change(keyed_path) {
+            return;
         }
+    }
 
-        self.update_keys();
+    if structure_changed {
+        // PatchField can also be invoked directly with a plain callback.
+        notify(path);
     }
 }
 
