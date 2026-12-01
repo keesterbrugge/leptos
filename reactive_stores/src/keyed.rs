@@ -145,6 +145,7 @@ where
     defined_at: &'static Location<'static>,
     path_segment: StorePathSegment,
     inner: Inner,
+    is_present: Option<fn(&Prev) -> bool>,
     read: fn(&Prev) -> &T,
     write: fn(&mut Prev) -> &mut T,
     pub(crate) key_fn: for<'a> fn(<T as KeyedIterable>::IterItem<'a>) -> K,
@@ -161,6 +162,7 @@ where
             defined_at: self.defined_at,
             path_segment: self.path_segment,
             inner: self.inner.clone(),
+            is_present: self.is_present,
             read: self.read,
             write: self.write,
             key_fn: self.key_fn,
@@ -193,10 +195,29 @@ where
             defined_at: Location::caller(),
             inner,
             path_segment,
+            is_present: None,
             read,
             write,
             key_fn,
         }
+    }
+
+    /// Creates an enum variant's keyed field. The predicate and projections
+    /// must describe the same variant. The predicate is checked under the
+    /// guard, so the variant cannot change between checking and projecting.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn new_variant(
+        inner: Inner,
+        path_segment: StorePathSegment,
+        key_fn: for<'a> fn(<T as KeyedIterable>::IterItem<'a>) -> K,
+        is_present: fn(&Prev) -> bool,
+        read: fn(&Prev) -> &T,
+        write: fn(&mut Prev) -> &mut T,
+    ) -> Self {
+        let mut field = Self::new(inner, path_segment, key_fn, read, write);
+        field.is_present = Some(is_present);
+        field
     }
 }
 
@@ -237,12 +258,24 @@ where
 
     fn reader(&self) -> Option<Self::Reader> {
         let inner = self.inner.reader()?;
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&inner))
+        {
+            return None;
+        }
         Some(Mapped::new_with_guard(inner, self.read))
     }
 
     fn writer(&self) -> Option<Self::Writer> {
         let mut parent = self.inner.writer()?;
         parent.untrack();
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&parent))
+        {
+            return None;
+        }
         let triggers = self.triggers_for_current_path();
         let guard = WriteGuard::new(triggers, parent);
         Some(MappedMut::new(guard, self.read, self.write))
