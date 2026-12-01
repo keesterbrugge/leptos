@@ -259,7 +259,7 @@ use std::{
     hash::Hash,
     ops::DerefMut,
     panic::Location,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 mod arc_field;
@@ -437,6 +437,10 @@ pub struct KeyMap(
     Map<StorePath, Box<dyn Any + Send + Sync>>,
     /// Map index -> key
     Map<(StorePath, usize), StorePathSegment>,
+    /// Paths of keyed fields whose rows a derived `Patch` added, removed or
+    /// moved, waiting for that patch to notify them (see
+    /// [`structure_changed`](Self::structure_changed))
+    Arc<Mutex<Vec<StorePath>>>,
 );
 
 impl KeyMap {
@@ -543,6 +547,30 @@ impl KeyMap {
         let guard = self.0.read().or_poisoned();
         let keys = guard.get(path)?.downcast_ref::<FieldKeys<K>>()?;
         Some(fun(keys))
+    }
+
+    /// Records that the rows of the keyed field at `path` were added,
+    /// removed or moved by a patch, so that the patch notifies the field's
+    /// `children` once it is done, as [`KeyedSubfield::patch`] does.
+    ///
+    /// Every keyed row tracks `this` on all of its ancestor paths. Notifying
+    /// the field in full would run the readers of every row, the rows just
+    /// removed among them, whose keys no longer resolve.
+    ///
+    /// # Usage
+    ///
+    /// You should not call this method directly from your code, as it's
+    /// an implementation detail of `reactive_stores`. This method was exposed
+    /// to implement the derive `Patch` macro for keyed fields.
+    #[doc(hidden)]
+    pub fn structure_changed(&self, path: &StorePath) {
+        self.2.lock().or_poisoned().push(path.clone());
+    }
+
+    /// The paths recorded by [`structure_changed`](Self::structure_changed)
+    /// since the last call, emptying the record.
+    pub(crate) fn take_structure_changes(&self) -> Vec<StorePath> {
+        std::mem::take(&mut *self.2.lock().or_poisoned())
     }
 
     fn contains_key(&self, key: &StorePath) -> bool {
