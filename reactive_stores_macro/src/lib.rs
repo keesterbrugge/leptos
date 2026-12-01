@@ -542,16 +542,17 @@ fn variant_to_tokens(
             (
                 quote! { #library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty> },
                 quote! {
-                    #library_path::Subfield::new(
+                    #library_path::Subfield::new_variant(
                         self,
                         #index.into(),
+                        |value| matches!(value, #variant_pattern),
                         |value| match value {
                             #projection => value,
-                            _ => panic!("accessed an enum field that is no longer matched"),
+                            _ => unreachable!("variant field checked under its guard"),
                         },
                         |value| match value {
                             #projection => value,
-                            _ => panic!("accessed an enum field that is no longer matched"),
+                            _ => unreachable!("variant field checked under its guard"),
                         },
                     )
                 },

@@ -4,6 +4,7 @@ use crate::{
     Subfield,
     path::{StorePath, StorePathSegment},
 };
+use or_poisoned::OrPoisoned;
 use reactive_graph::{
     owner::Storage,
     traits::{
@@ -16,7 +17,7 @@ use std::{
     hash::Hash,
     ops::{Deref, DerefMut, IndexMut},
     panic::Location,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 /// Reference-counted access to a single field of type `T`.
@@ -270,6 +271,23 @@ where
     #[track_caller]
     fn from(value: AtKeyed<Inner, Prev, K, T>) -> Self {
         Self::from_field(value)
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> ArcField<T> {
+    pub(crate) fn retaining_last_value(mut self) -> Self {
+        let read = self.read;
+        let last =
+            RwLock::new(read().map(|reader| Arc::new((*reader).clone())));
+        self.read = Arc::new(move || {
+            if let Some(reader) = read() {
+                *last.write().or_poisoned() = Some(Arc::new((*reader).clone()));
+                Some(reader)
+            } else {
+                last.read().or_poisoned().clone().map(StoreFieldReader::new)
+            }
+        });
+        self
     }
 }
 

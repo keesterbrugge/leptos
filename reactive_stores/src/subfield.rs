@@ -23,6 +23,7 @@ pub struct Subfield<Inner, Prev, T> {
     defined_at: &'static Location<'static>,
     path_segment: StorePathSegment,
     inner: Inner,
+    is_present: Option<fn(&Prev) -> bool>,
     read: fn(&Prev) -> &T,
     write: fn(&mut Prev) -> &mut T,
     ty: PhantomData<T>,
@@ -38,6 +39,7 @@ where
             defined_at: self.defined_at,
             path_segment: self.path_segment,
             inner: self.inner.clone(),
+            is_present: self.is_present,
             read: self.read,
             write: self.write,
             ty: self.ty,
@@ -61,10 +63,26 @@ impl<Inner, Prev, T> Subfield<Inner, Prev, T> {
             defined_at: Location::caller(),
             inner,
             path_segment,
+            is_present: None,
             read,
             write,
             ty: PhantomData,
         }
+    }
+
+    /// Creates a variant projection whose presence is checked under its guard.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn new_variant(
+        inner: Inner,
+        path_segment: StorePathSegment,
+        is_present: fn(&Prev) -> bool,
+        read: fn(&Prev) -> &T,
+        write: fn(&mut Prev) -> &mut T,
+    ) -> Self {
+        let mut field = Self::new(inner, path_segment, read, write);
+        field.is_present = Some(is_present);
+        field
     }
 }
 
@@ -101,6 +119,12 @@ where
 
     fn reader(&self) -> Option<Self::Reader> {
         let inner = self.inner.reader()?;
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&inner))
+        {
+            return None;
+        }
         Some(Mapped::new_with_guard(inner, self.read))
     }
 
@@ -112,6 +136,12 @@ where
         // so that it doesn't notify on the parent's `this` trigger, which would notify our
         // siblings too
         parent.untrack();
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&parent))
+        {
+            return None;
+        }
         let triggers = self.triggers_for_current_path();
         let guard = WriteGuard::new(triggers, parent);
         Some(MappedMut::new(guard, self.read, self.write))
