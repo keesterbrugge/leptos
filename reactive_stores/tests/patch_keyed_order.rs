@@ -32,7 +32,10 @@ struct Line {
 }
 
 fn line(id: u32, text: &str) -> Line {
-    Line { id, text: text.into() }
+    Line {
+        id,
+        text: text.into(),
+    }
 }
 
 #[tokio::test]
@@ -48,7 +51,6 @@ async fn a_removed_rows_reader_of_a_later_field_runs_after_the_list_drops_it() {
     let row_owners: Arc<Mutex<HashMap<u32, Owner>>> = Default::default();
     // what `<For>` does: drop the owner of a row whose key left the list
     {
-        let rows = rows.clone();
         let row_owners = row_owners.clone();
         Effect::new_sync(move |_| {
             rows.track_field();
@@ -72,7 +74,7 @@ async fn a_removed_rows_reader_of_a_later_field_runs_after_the_list_drops_it() {
             Effect::new_sync(move |_| {
                 // a value shared by the page, patched after the list
                 let _ = store.total().get();
-                if row.clone().text().try_read().is_none() {
+                if row.text().try_read().is_none() {
                     failed.lock().unwrap().push(id);
                 }
             });

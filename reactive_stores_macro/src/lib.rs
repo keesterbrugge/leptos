@@ -311,12 +311,12 @@ impl ModelTy {
                 })
                 .collect::<Result<Vec<_>>>()
                 .map(|fields| fields.into_iter().unzip()),
-            ModelTy::Enum { variants } => Ok(variants
+            ModelTy::Enum { variants } => variants
                 .iter()
                 .map(|variant| {
                     let Variant { ident, fields, .. } = variant;
 
-                    (
+                    Ok((
                         variant_to_tokens(
                             false,
                             library_path,
@@ -326,7 +326,7 @@ impl ModelTy {
                             any_store_field,
                             name,
                             fields,
-                        ),
+                        )?,
                         variant_to_tokens(
                             true,
                             library_path,
@@ -336,10 +336,11 @@ impl ModelTy {
                             any_store_field,
                             name,
                             fields,
-                        ),
-                    )
+                        )?,
+                    ))
                 })
-                .unzip()),
+                .collect::<Result<Vec<_>>>()
+                .map(|fields| fields.into_iter().unzip()),
         }
     }
 }
@@ -452,7 +453,7 @@ fn variant_to_tokens(
     any_store_field: &Ident,
     name: &Ident,
     fields: &Fields,
-) -> proc_macro2::TokenStream {
+) -> Result<proc_macro2::TokenStream> {
     // the method name will always be the snake_cased ident
     let orig_ident = &ident;
     let ident =
@@ -463,7 +464,7 @@ fn variant_to_tokens(
         // true when this field matches
         Fields::Unit => {
             // default subfield
-            if include_body {
+            Ok(if include_body {
                 quote! {
                     fn #ident(self) -> bool {
                         match #library_path::StoreField::reader(&self) {
@@ -479,7 +480,7 @@ fn variant_to_tokens(
                 quote! {
                     fn #ident(self) -> bool;
                 }
-            }
+            })
         }
         // If an enum branch has named fields, we create N + 1 methods:
         // 1 `bool` subfield, which is true when this field matches
@@ -503,23 +504,46 @@ fn variant_to_tokens(
                 }
             };
 
-            tokens.extend(fields
-                .named
-                .iter()
-                .enumerate()
-                .map(|(field_idx, field)| {
-                    // Give each field of the variant a distinct path segment so
-                    // writing one field does not wake subscribers of a sibling.
-                    let segment = field_idx;
-                    let field_ident = field.ident.as_ref().unwrap();
-                    let field_ty = &field.ty;
-                    let combined_ident = Ident::new(
-                        &format!("{ident}_{field_ident}"),
-                        field_ident.span(),
-                    );
+            for (field_idx, field) in fields.named.iter().enumerate() {
+                // Give each field of the variant a distinct path segment so
+                // writing one field does not wake subscribers of a sibling.
+                let segment = field_idx;
+                let field_ident = field.ident.as_ref().unwrap();
+                let field_ty = &field.ty;
+                let combined_ident = Ident::new(
+                    &format!("{ident}_{field_ident}"),
+                    field_ident.span(),
+                );
 
-                    // default subfield
-                    if include_body {
+                if let Some((keyed_by, key_ty)) = keyed_mode(&field.attrs)? {
+                    let read = quote! {
+                        |prev| {
+                            match prev {
+                                #name::#orig_ident { #field_ident, .. } => Some(#field_ident),
+                                _ => None,
+                            }
+                            .expect("accessed an enum field that is no longer matched")
+                        }
+                    };
+                    tokens.extend(keyed_variant_field(
+                            include_body,
+                            library_path,
+                            &combined_ident,
+                            any_store_field,
+                            name,
+                            clear_generics,
+                            &key_ty,
+                            field_ty,
+                            segment,
+                            &keyed_by,
+                            quote! { matches!(&*reader, #name::#orig_ident { .. }) },
+                            &read,
+                        ));
+                    continue;
+                }
+
+                // default subfield
+                tokens.extend(if include_body {
                         quote! {
                             fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>> {
                                 #library_path::StoreField::track_field(&self);
@@ -555,10 +579,10 @@ fn variant_to_tokens(
                         quote! {
                             fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>>;
                         }
-                    }
-                }));
+                    });
+            }
 
-            tokens
+            Ok(tokens)
         }
         // If an enum branch has unnamed fields, we create N + 1 methods:
         // 1 `bool` subfield, which is true when this field matches
@@ -584,26 +608,48 @@ fn variant_to_tokens(
 
             let number_of_fields = fields.unnamed.len();
 
-            tokens.extend(fields
-                .unnamed
-                .iter()
-                .enumerate()
-                .map(|(idx, field)| {
-                    let segment = idx;
-                    let field_ident = idx;
-                    let field_ty = &field.ty;
-                    let combined_ident = Ident::new(
-                        &format!("{ident}_{field_ident}"),
-                        ident.span(),
-                    );
+            for (idx, field) in fields.unnamed.iter().enumerate() {
+                let segment = idx;
+                let field_ident = idx;
+                let field_ty = &field.ty;
+                let combined_ident =
+                    Ident::new(&format!("{ident}_{field_ident}"), ident.span());
 
-                    let ignore_before = (0..idx).map(|_| quote! { _, });
-                    let ignore_before2 = ignore_before.clone();
-                    let ignore_after = (idx..number_of_fields.saturating_sub(1)).map(|_| quote !{_, });
-                    let ignore_after2 = ignore_after.clone();
+                let ignore_before = (0..idx).map(|_| quote! { _, });
+                let ignore_before2 = ignore_before.clone();
+                let ignore_after = (idx..number_of_fields.saturating_sub(1))
+                    .map(|_| quote! {_, });
+                let ignore_after2 = ignore_after.clone();
 
-                    // default subfield
-                    if include_body {
+                if let Some((keyed_by, key_ty)) = keyed_mode(&field.attrs)? {
+                    let read = quote! {
+                        |prev| {
+                            match prev {
+                                #name::#orig_ident(#(#ignore_before)* this, #(#ignore_after)*) => Some(this),
+                                _ => None,
+                            }
+                            .expect("accessed an enum field that is no longer matched")
+                        }
+                    };
+                    tokens.extend(keyed_variant_field(
+                        include_body,
+                        library_path,
+                        &combined_ident,
+                        any_store_field,
+                        name,
+                        clear_generics,
+                        &key_ty,
+                        field_ty,
+                        segment,
+                        &keyed_by,
+                        quote! { matches!(&*reader, #name::#orig_ident(..)) },
+                        &read,
+                    ));
+                    continue;
+                }
+
+                // default subfield
+                tokens.extend(if include_body {
                         quote! {
                             fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>> {
                                 #library_path::StoreField::track_field(&self);
@@ -639,10 +685,70 @@ fn variant_to_tokens(
                         quote! {
                             fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>>;
                         }
-                    }
-                }));
+                    });
+            }
 
-            tokens
+            Ok(tokens)
+        }
+    }
+}
+
+/// The key closure and key type of a field marked `#[store(key: K = …)]`.
+fn keyed_mode(attrs: &[Attribute]) -> Result<Option<(ExprClosure, Type)>> {
+    Ok(parse_store_modes(attrs)?
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|mode| match mode {
+            SubfieldMode::Keyed(closure, ty) => Some((*closure, *ty)),
+            SubfieldMode::Skip => None,
+        }))
+}
+
+/// The accessor of a keyed field held by an enum variant: `Some` keyed
+/// subfield while the variant matches, as a keyed struct field gives one.
+#[allow(clippy::too_many_arguments)]
+fn keyed_variant_field(
+    include_body: bool,
+    library_path: &proc_macro2::TokenStream,
+    combined_ident: &Ident,
+    any_store_field: &Ident,
+    name: &Ident,
+    clear_generics: &Generics,
+    key_ty: &Type,
+    field_ty: &Type,
+    segment: usize,
+    keyed_by: &ExprClosure,
+    matches: proc_macro2::TokenStream,
+    read: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let signature = quote! {
+        #[track_caller]
+        fn #combined_ident(self) -> Option<#library_path::KeyedSubfield<#any_store_field, #name #clear_generics, #key_ty, #field_ty>>
+    };
+    if !include_body {
+        return quote! { #signature; };
+    }
+    // the same closure serves for writes: matching `&mut Prev` binds the
+    // field by `&mut`, as the plain variant accessors rely on
+    let write = read;
+    quote! {
+        #signature {
+            #library_path::StoreField::track_field(&self);
+            let reader = #library_path::StoreField::reader(&self);
+            let matches = reader
+                .map(|reader| #matches)
+                .unwrap_or(false);
+            if matches {
+                Some(#library_path::KeyedSubfield::new(
+                    self,
+                    #segment.into(),
+                    #keyed_by,
+                    #read,
+                    #write,
+                ))
+            } else {
+                None
+            }
         }
     }
 }
@@ -785,9 +891,9 @@ impl PatchModel {
                 // variant, mirroring the numbering used by the `Store`
                 // derive, so that `notify` targets the same triggers the
                 // field accessors subscribe to.
-                let arms = variants.iter().map(|variant| {
+                let arms = variants.iter().map(|variant| -> Result<TokenStream> {
                     let Variant { ident, fields, .. } = variant;
-                    match fields {
+                    Ok(match fields {
                         Fields::Unit => {
                             // same variant, no payload: nothing to patch
                             quote! {
@@ -815,13 +921,12 @@ impl PatchModel {
                                 } else {
                                     quote! { new_path.replace_last(#segment); }
                                 };
-                                quote! {
+                                let patch = variant_field_patch(&library_path, &f.attrs, &self_bind, &new_bind)?;
+                                Ok(quote! {
                                     #advance
-                                    #library_path::PatchField::patch_field(
-                                        #self_bind, #new_bind, &new_path, notify, keys,
-                                    );
-                                }
-                            });
+                                    #patch
+                                })
+                            }).collect::<Result<Vec<_>>>()?;
                             quote! {
                                 (
                                     #name::#ident { #(#self_binds),* },
@@ -839,7 +944,7 @@ impl PatchModel {
                             let new_binds = (0..unnamed.unnamed.len()).map(|i| {
                                 Ident::new(&format!("new_{i}"), Span::call_site())
                             });
-                            let patches = (0..unnamed.unnamed.len()).map(|i| {
+                            let patches = unnamed.unnamed.iter().enumerate().map(|(i, f)| {
                                 let self_bind = Ident::new(&format!("self_{i}"), Span::call_site());
                                 let new_bind = Ident::new(&format!("new_{i}"), Span::call_site());
                                 let segment = i;
@@ -848,13 +953,12 @@ impl PatchModel {
                                 } else {
                                     quote! { new_path.replace_last(#segment); }
                                 };
-                                quote! {
+                                let patch = variant_field_patch(&library_path, &f.attrs, &self_bind, &new_bind)?;
+                                Ok(quote! {
                                     #advance
-                                    #library_path::PatchField::patch_field(
-                                        #self_bind, #new_bind, &new_path, notify, keys,
-                                    );
-                                }
-                            });
+                                    #patch
+                                })
+                            }).collect::<Result<Vec<_>>>()?;
                             quote! {
                                 (
                                     #name::#ident( #(#self_binds),* ),
@@ -865,8 +969,8 @@ impl PatchModel {
                                 }
                             }
                         }
-                    }
-                }).collect::<Vec<_>>();
+                    })
+                }).collect::<Result<Vec<_>>>()?;
 
                 quote! {
                     match (&mut *self, new) {
@@ -905,6 +1009,29 @@ impl PatchModel {
             }
         })
     }
+}
+
+/// Patches one field of an enum variant: by key for a field marked
+/// `#[store(key: …)]`, as a keyed struct field is patched; otherwise by
+/// its own `PatchField`.
+fn variant_field_patch(
+    library_path: &proc_macro2::TokenStream,
+    attrs: &[Attribute],
+    self_bind: &Ident,
+    new_bind: &Ident,
+) -> Result<TokenStream> {
+    Ok(match keyed_mode(attrs)? {
+        Some((closure, _ty)) => quote! {
+            #library_path::patch_keyed_field(
+                #self_bind, #new_bind, &new_path, notify, keys, #closure,
+            );
+        },
+        None => quote! {
+            #library_path::PatchField::patch_field(
+                #self_bind, #new_bind, &new_path, notify, keys,
+            );
+        },
+    })
 }
 
 fn parse_patch_closure(attrs: &[Attribute]) -> Result<Option<ExprClosure>> {
