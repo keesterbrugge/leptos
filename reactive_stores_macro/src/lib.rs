@@ -311,35 +311,37 @@ impl ModelTy {
                 })
                 .collect::<Result<Vec<_>>>()
                 .map(|fields| fields.into_iter().unzip()),
-            ModelTy::Enum { variants } => Ok(variants
-                .iter()
-                .map(|variant| {
-                    let Variant { ident, fields, .. } = variant;
-
-                    (
-                        variant_to_tokens(
-                            false,
-                            library_path,
-                            ident,
-                            generics,
-                            clear_generics,
-                            any_store_field,
-                            name,
-                            fields,
-                        ),
-                        variant_to_tokens(
-                            true,
-                            library_path,
-                            ident,
-                            generics,
-                            clear_generics,
-                            any_store_field,
-                            name,
-                            fields,
-                        ),
-                    )
-                })
-                .unzip()),
+            ModelTy::Enum { variants } => {
+                let width = enum_field_width(variants);
+                variants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, variant)| {
+                        let offset = width * (index + 1);
+                        Ok((
+                            variant_to_tokens(
+                                false,
+                                library_path,
+                                clear_generics,
+                                any_store_field,
+                                name,
+                                variant,
+                                offset,
+                            )?,
+                            variant_to_tokens(
+                                true,
+                                library_path,
+                                clear_generics,
+                                any_store_field,
+                                name,
+                                variant,
+                                offset,
+                            )?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(|variants| variants.into_iter().unzip())
+            }
         }
     }
 }
@@ -442,209 +444,135 @@ fn field_to_tokens(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+// Keyed fields have persistent key maps. Reserve separate path segments
+// for them so variants (and their different key types) cannot share a map.
+// Plain variant fields retain their existing positional paths.
+fn enum_field_width(variants: &[Variant]) -> usize {
+    variants
+        .iter()
+        .map(|variant| variant.fields.len())
+        .max()
+        .unwrap_or(0)
+}
+
+fn keyed_mode(field: &Field) -> Result<Option<(Box<ExprClosure>, Box<Type>)>> {
+    Ok(parse_store_modes(&field.attrs)?
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|mode| match mode {
+            SubfieldMode::Keyed(key_fn, key_ty) => Some((key_fn, key_ty)),
+            SubfieldMode::Skip => None,
+        }))
+}
+
 fn variant_to_tokens(
     include_body: bool,
-    library_path: &proc_macro2::TokenStream,
-    ident: &Ident,
-    _generics: &Generics,
+    library_path: &TokenStream,
     clear_generics: &Generics,
     any_store_field: &Ident,
     name: &Ident,
-    fields: &Fields,
-) -> proc_macro2::TokenStream {
-    // the method name will always be the snake_cased ident
-    let orig_ident = &ident;
-    let ident =
+    variant: &Variant,
+    keyed_offset: usize,
+) -> Result<TokenStream> {
+    let Variant { ident, fields, .. } = variant;
+    let method =
         Ident::new(&ident.to_string().to_case(Case::Snake), ident.span());
-
-    match fields {
-        // For unit enum fields, we will just return a `bool` subfield, which is
-        // true when this field matches
-        Fields::Unit => {
-            // default subfield
-            if include_body {
-                quote! {
-                    fn #ident(self) -> bool {
-                        match #library_path::StoreField::reader(&self) {
-                            Some(reader) => {
-                                #library_path::StoreField::track_field(&self);
-                                matches!(&*reader, #name::#orig_ident)
-                            },
-                            None => false
-                        }
+    let variant_pattern = match fields {
+        Fields::Unit => quote! { #name::#ident },
+        Fields::Named(_) => quote! { #name::#ident { .. } },
+        Fields::Unnamed(_) => quote! { #name::#ident ( .. ) },
+    };
+    let mut tokens = if include_body {
+        quote! {
+            fn #method(self) -> bool {
+                match #library_path::StoreField::reader(&self) {
+                    Some(reader) => {
+                        #library_path::track_variant(&self);
+                        matches!(&*reader, #variant_pattern)
                     }
-                }
-            } else {
-                quote! {
-                    fn #ident(self) -> bool;
+                    None => false,
                 }
             }
         }
-        // If an enum branch has named fields, we create N + 1 methods:
-        // 1 `bool` subfield, which is true when this field matches
-        // N `Option<T>` subfields for each of the named fields
-        Fields::Named(fields) => {
-            let mut tokens = if include_body {
+    } else {
+        quote! { fn #method(self) -> bool; }
+    };
+
+    for (index, field) in fields.iter().enumerate() {
+        let field_ty = &field.ty;
+        let (field_name, projection) = match &field.ident {
+            Some(field_ident) => (
+                field_ident.to_string(),
+                quote! { #name::#ident { #field_ident: value, .. } },
+            ),
+            None => {
+                let before = (0..index).map(|_| quote! { _, });
+                (
+                    index.to_string(),
+                    quote! { #name::#ident( #(#before)* value, .. ) },
+                )
+            }
+        };
+        let accessor =
+            Ident::new(&format!("{method}_{field_name}"), ident.span());
+        let (field_type, constructor) = if let Some((key_fn, key_ty)) =
+            keyed_mode(field)?
+        {
+            let segment = keyed_offset + index;
+            (
+                quote! { #library_path::KeyedSubfield<#any_store_field, #name #clear_generics, #key_ty, #field_ty> },
                 quote! {
-                    fn #ident(self) -> bool {
-                        match #library_path::StoreField::reader(&self) {
-                            Some(reader) => {
-                                #library_path::StoreField::track_field(&self);
-                                matches!(&*reader, #name::#orig_ident { .. })
-                            },
-                            None => false
-                        }
-                    }
-                }
-            } else {
+                    #library_path::KeyedSubfield::<#any_store_field, #name #clear_generics, #key_ty, #field_ty>::new_variant(
+                        self,
+                        #segment.into(),
+                        #key_fn,
+                        |value| matches!(value, #variant_pattern),
+                        |value| match value {
+                            #projection => value,
+                            _ => unreachable!("keyed variant field checked under its guard"),
+                        },
+                        |value| match value {
+                            #projection => value,
+                            _ => unreachable!("keyed variant field checked under its guard"),
+                        },
+                    )
+                },
+            )
+        } else {
+            (
+                quote! { #library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty> },
                 quote! {
-                    fn #ident(self) -> bool;
+                    #library_path::Subfield::new_variant(
+                        self,
+                        #index.into(),
+                        |value| matches!(value, #variant_pattern),
+                        |value| match value {
+                            #projection => value,
+                            _ => unreachable!("variant field checked under its guard"),
+                        },
+                        |value| match value {
+                            #projection => value,
+                            _ => unreachable!("variant field checked under its guard"),
+                        },
+                    )
+                },
+            )
+        };
+        let signature = quote! { fn #accessor(self) -> Option<#field_type> };
+        tokens.extend(if include_body {
+            quote! {
+                #signature {
+                    #library_path::track_variant(&self);
+                    let matches = #library_path::StoreField::reader(&self)
+                        .is_some_and(|reader| matches!(&*reader, #variant_pattern));
+                    matches.then(|| #constructor)
                 }
-            };
-
-            tokens.extend(fields
-                .named
-                .iter()
-                .enumerate()
-                .map(|(field_idx, field)| {
-                    // Give each field of the variant a distinct path segment so
-                    // writing one field does not wake subscribers of a sibling.
-                    let segment = field_idx;
-                    let field_ident = field.ident.as_ref().unwrap();
-                    let field_ty = &field.ty;
-                    let combined_ident = Ident::new(
-                        &format!("{ident}_{field_ident}"),
-                        field_ident.span(),
-                    );
-
-                    // default subfield
-                    if include_body {
-                        quote! {
-                            fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>> {
-                                #library_path::StoreField::track_field(&self);
-                                let reader = #library_path::StoreField::reader(&self);
-                                let matches = reader
-                                    .map(|reader| matches!(&*reader, #name::#orig_ident { .. }))
-                                    .unwrap_or(false);
-                                if matches {
-                                    Some(#library_path::Subfield::new(
-                                        self,
-                                        #segment.into(),
-                                        |prev| {
-                                            match prev {
-                                                #name::#orig_ident { #field_ident, .. } => Some(#field_ident),
-                                                _ => None,
-                                            }
-                                            .expect("accessed an enum field that is no longer matched")
-                                        },
-                                        |prev| {
-                                            match prev {
-                                                #name::#orig_ident { #field_ident, .. } => Some(#field_ident),
-                                                _ => None,
-                                            }
-                                            .expect("accessed an enum field that is no longer matched")
-                                        },
-                                    ))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    } else {
-                        quote! {
-                            fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>>;
-                        }
-                    }
-                }));
-
-            tokens
-        }
-        // If an enum branch has unnamed fields, we create N + 1 methods:
-        // 1 `bool` subfield, which is true when this field matches
-        // N `Option<T>` subfields for each of the unnamed fields
-        Fields::Unnamed(fields) => {
-            let mut tokens = if include_body {
-                quote! {
-                    fn #ident(self) -> bool {
-                        match #library_path::StoreField::reader(&self) {
-                            Some(reader) => {
-                                #library_path::StoreField::track_field(&self);
-                                matches!(&*reader, #name::#orig_ident { .. })
-                            },
-                            None => false
-                        }
-                    }
-                }
-            } else {
-                quote! {
-                    fn #ident(self) -> bool;
-                }
-            };
-
-            let number_of_fields = fields.unnamed.len();
-
-            tokens.extend(fields
-                .unnamed
-                .iter()
-                .enumerate()
-                .map(|(idx, field)| {
-                    let segment = idx;
-                    let field_ident = idx;
-                    let field_ty = &field.ty;
-                    let combined_ident = Ident::new(
-                        &format!("{ident}_{field_ident}"),
-                        ident.span(),
-                    );
-
-                    let ignore_before = (0..idx).map(|_| quote! { _, });
-                    let ignore_before2 = ignore_before.clone();
-                    let ignore_after = (idx..number_of_fields.saturating_sub(1)).map(|_| quote !{_, });
-                    let ignore_after2 = ignore_after.clone();
-
-                    // default subfield
-                    if include_body {
-                        quote! {
-                            fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>> {
-                                #library_path::StoreField::track_field(&self);
-                                let reader = #library_path::StoreField::reader(&self);
-                                let matches = reader
-                                    .map(|reader| matches!(&*reader, #name::#orig_ident(..)))
-                                    .unwrap_or(false);
-                                if matches {
-                                    Some(#library_path::Subfield::new(
-                                        self,
-                                        #segment.into(),
-                                        |prev| {
-                                            match prev {
-                                                #name::#orig_ident(#(#ignore_before)* this, #(#ignore_after)*) => Some(this),
-                                                _ => None,
-                                            }
-                                            .expect("accessed an enum field that is no longer matched")
-                                        },
-                                        |prev| {
-                                            match prev {
-                                                #name::#orig_ident(#(#ignore_before2)* this, #(#ignore_after2)*) => Some(this),
-                                                _ => None,
-                                            }
-                                            .expect("accessed an enum field that is no longer matched")
-                                        },
-                                    ))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    } else {
-                        quote! {
-                            fn #combined_ident(self) -> Option<#library_path::Subfield<#any_store_field, #name #clear_generics, #field_ty>>;
-                        }
-                    }
-                }));
-
-            tokens
-        }
+            }
+        } else {
+            quote! { #signature; }
+        });
     }
+    Ok(tokens)
 }
 
 struct PatchModel {
@@ -751,34 +679,14 @@ impl PatchModel {
                         }
                     } else if let Some(closure) = keyed {
                         quote! {
-                            let structure_changed = #library_path::PatchFieldKeyed::patch_field_keyed(
+                            #library_path::patch_keyed_field(
                                 &mut self.#locator,
                                 new.#locator,
+                                &new_path,
                                 notify,
                                 keys,
                                 #closure,
-                                |key| {
-                                    // the keys live under the field's
-                                    // own path; read them only if
-                                    // something iterated the field by
-                                    // key, as an empty set created here
-                                    // would be taken as complete later
-                                    let keys = keys.as_ref()?;
-                                    let segment = keys
-                                        .with_existing_field_keys(
-                                            &new_path,
-                                            |keys| keys.get(key),
-                                        )
-                                        .flatten()
-                                        .map(|(_, idx)| idx)?;
-                                    let mut path = new_path.clone();
-                                    path.push(segment);
-                                    Some(path)
-                                }
                             );
-                            if structure_changed {
-                                notify(&new_path);
-                            }
                             new_path.replace_last(#idx + 1);
                         }
                     } else {
@@ -801,102 +709,80 @@ impl PatchModel {
                 }
             }
             PatchModelTy::Enum { variants } => {
-                // Number every variant field with its index within the
-                // variant, mirroring the numbering used by the `Store`
-                // derive, so that `notify` targets the same triggers the
-                // field accessors subscribe to.
-                let arms = variants.iter().map(|variant| {
+                let width = enum_field_width(variants);
+                let arms = variants.iter().enumerate().map(|(variant_index, variant)| {
                     let Variant { ident, fields, .. } = variant;
-                    match fields {
-                        Fields::Unit => {
-                            // same variant, no payload: nothing to patch
-                            quote! {
-                                (#name::#ident, #name::#ident) => {}
-                            }
+                    let mut old_fields = Vec::new();
+                    let mut new_fields = Vec::new();
+                    let mut patches = Vec::new();
+                    for (index, field) in fields.iter().enumerate() {
+                        let old = Ident::new(&format!("old_{index}"), ident.span());
+                        let new = Ident::new(&format!("new_{index}"), ident.span());
+                        if let Some(field_ident) = &field.ident {
+                            old_fields.push(quote! { #field_ident: #old });
+                            new_fields.push(quote! { #field_ident: #new });
+                        } else {
+                            old_fields.push(quote! { #old });
+                            new_fields.push(quote! { #new });
                         }
-                        Fields::Named(named) => {
-                            let self_binds = named.named.iter().map(|f| {
-                                let id = f.ident.as_ref().unwrap();
-                                let bind = Ident::new(&format!("self_{id}"), id.span());
-                                quote! { #id: #bind }
-                            });
-                            let new_binds = named.named.iter().map(|f| {
-                                let id = f.ident.as_ref().unwrap();
-                                let bind = Ident::new(&format!("new_{id}"), id.span());
-                                quote! { #id: #bind }
-                            });
-                            let patches = named.named.iter().enumerate().map(|(i, f)| {
-                                let id = f.ident.as_ref().unwrap();
-                                let self_bind = Ident::new(&format!("self_{id}"), id.span());
-                                let new_bind = Ident::new(&format!("new_{id}"), id.span());
-                                let segment = i;
-                                let advance = if i == 0 {
-                                    quote! { new_path.push(#segment); }
-                                } else {
-                                    quote! { new_path.replace_last(#segment); }
-                                };
-                                quote! {
-                                    #advance
-                                    #library_path::PatchField::patch_field(
-                                        #self_bind, #new_bind, &new_path, notify, keys,
-                                    );
-                                }
-                            });
+                        let keyed = keyed_mode(field)?;
+                        let segment = if keyed.is_some() {
+                            width * (variant_index + 1) + index
+                        } else {
+                            index
+                        };
+                        let advance = if index == 0 {
+                            quote! { new_path.push(#segment); }
+                        } else {
+                            quote! { new_path.replace_last(#segment); }
+                        };
+                        let patch = if let Some((key_fn, key_ty)) = keyed {
+                            let field_ty = &field.ty;
                             quote! {
-                                (
-                                    #name::#ident { #(#self_binds),* },
-                                    #name::#ident { #(#new_binds),* },
-                                ) => {
-                                    let mut new_path = path.clone();
-                                    #(#patches)*
-                                }
+                                #library_path::patch_keyed_field::<#key_ty, #field_ty>(
+                                    #old, #new, &new_path, notify, keys, #key_fn,
+                                );
                             }
-                        }
-                        Fields::Unnamed(unnamed) => {
-                            let self_binds = (0..unnamed.unnamed.len()).map(|i| {
-                                Ident::new(&format!("self_{i}"), Span::call_site())
-                            });
-                            let new_binds = (0..unnamed.unnamed.len()).map(|i| {
-                                Ident::new(&format!("new_{i}"), Span::call_site())
-                            });
-                            let patches = (0..unnamed.unnamed.len()).map(|i| {
-                                let self_bind = Ident::new(&format!("self_{i}"), Span::call_site());
-                                let new_bind = Ident::new(&format!("new_{i}"), Span::call_site());
-                                let segment = i;
-                                let advance = if i == 0 {
-                                    quote! { new_path.push(#segment); }
-                                } else {
-                                    quote! { new_path.replace_last(#segment); }
-                                };
-                                quote! {
-                                    #advance
-                                    #library_path::PatchField::patch_field(
-                                        #self_bind, #new_bind, &new_path, notify, keys,
-                                    );
-                                }
-                            });
+                        } else {
                             quote! {
-                                (
-                                    #name::#ident( #(#self_binds),* ),
-                                    #name::#ident( #(#new_binds),* ),
-                                ) => {
-                                    let mut new_path = path.clone();
-                                    #(#patches)*
-                                }
+                                #library_path::PatchField::patch_field(
+                                    #old, #new, &new_path, notify, keys,
+                                );
                             }
-                        }
+                        };
+                        patches.push(quote! { #advance #patch });
                     }
-                }).collect::<Vec<_>>();
+                    let (old, new) = match fields {
+                        Fields::Unit => (
+                            quote! { #name::#ident },
+                            quote! { #name::#ident },
+                        ),
+                        Fields::Named(_) => (
+                            quote! { #name::#ident { #(#old_fields),* } },
+                            quote! { #name::#ident { #(#new_fields),* } },
+                        ),
+                        Fields::Unnamed(_) => (
+                            quote! { #name::#ident( #(#old_fields),* ) },
+                            quote! { #name::#ident( #(#new_fields),* ) },
+                        ),
+                    };
+                    let patch = (!patches.is_empty()).then(|| quote! {
+                        let mut new_path = path.clone();
+                        #(#patches)*
+                    });
+                    Ok(quote! { (#old, #new) => { #patch } })
+                }).collect::<Result<Vec<_>>>()?;
 
                 quote! {
                     match (&mut *self, new) {
                         #(#arms)*
                         // discriminant changed: replace the whole value and
                         // notify the enum's own path, which wakes subscribers of
-                        // every variant accessor (they track `this` on this path).
+                        // every variant accessor (they track `this` on this path);
+                        // keyed fields below it lost or gained every row.
                         (this, new) => {
                             *this = new;
-                            notify(path);
+                            #library_path::patch_replaced(path, notify, keys);
                         }
                     }
                 }

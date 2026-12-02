@@ -67,8 +67,16 @@ pub trait StoreField: Sized {
     fn keys(&self) -> Option<KeyMap>;
 
     /// Returns triggers for this field, and all parent fields.
+    ///
+    /// A write here may add, remove or move the rows of keyed fields below
+    /// it, so their `children` triggers come first: what iterates such a
+    /// field (and drops the rows whose keys left) is then notified before
+    /// the readers of those rows, as when the field is patched.
     fn triggers_for_current_path(&self) -> Vec<ArcTrigger> {
-        self.triggers_for_path(self.path().into_iter().collect())
+        let path: StorePath = self.path().into_iter().collect();
+        let mut triggers = keyed_structure_triggers(self, &path);
+        triggers.extend(self.triggers_for_path(path));
+        triggers
     }
 
     /// Returns triggers for the field at the given path, and all parent fields
@@ -127,7 +135,7 @@ where
 {
     type Value = T;
     type Reader = Plain<T>;
-    type Writer = WriteGuard<ArcTrigger, UntrackedWriteGuard<T>>;
+    type Writer = WriteGuard<Vec<ArcTrigger>, UntrackedWriteGuard<T>>;
 
     #[track_caller]
     fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {
@@ -138,30 +146,7 @@ where
 
     #[track_caller]
     fn get_trigger_unkeyed(&self, path: StorePath) -> StoreFieldTrigger {
-        let caller = std::panic::Location::caller();
-        let orig_path = path.clone();
-
-        let mut path = StorePath::with_capacity(orig_path.len());
-        for segment in &orig_path {
-            let parent_is_keyed = self.keys.contains_key(&path);
-
-            if parent_is_keyed {
-                let key = self
-                    .keys
-                    .get_key_for_index(&(path.clone(), segment.0))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "could not find key for index {:?} at {}",
-                            (path.clone(), segment.0),
-                            caller
-                        )
-                    });
-                path.push(key);
-            } else {
-                path.push(*segment);
-            }
-        }
-        self.get_trigger(path)
+        self.get_trigger(self.keys.resolve_path(&path))
     }
 
     #[track_caller]
@@ -183,7 +168,11 @@ where
     fn writer(&self) -> Option<Self::Writer> {
         let trigger = self.get_trigger(Default::default());
         let guard = UntrackedWriteGuard::try_new(Arc::clone(&self.value))?;
-        Some(WriteGuard::new(trigger.children, guard))
+        // see `triggers_for_current_path`: keyed fields' structure first
+        let mut triggers =
+            keyed_structure_triggers(self, &StorePath::default());
+        triggers.push(trigger.children);
+        Some(WriteGuard::new(triggers, guard))
     }
 
     #[track_caller]
@@ -199,7 +188,7 @@ where
 {
     type Value = T;
     type Reader = Plain<T>;
-    type Writer = WriteGuard<ArcTrigger, UntrackedWriteGuard<T>>;
+    type Writer = WriteGuard<Vec<ArcTrigger>, UntrackedWriteGuard<T>>;
 
     #[track_caller]
     fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {
@@ -247,4 +236,21 @@ where
     fn keys(&self) -> Option<KeyMap> {
         self.inner.try_get_value().and_then(|inner| inner.keys())
     }
+}
+
+/// The `children` triggers of the keyed fields at or below `path` that have
+/// keys, outermost first.
+fn keyed_structure_triggers<F: StoreField>(
+    field: &F,
+    path: &StorePath,
+) -> Vec<ArcTrigger> {
+    field
+        .keys()
+        .map(|keys| {
+            keys.keyed_paths_under(path)
+                .into_iter()
+                .map(|keyed| field.get_trigger(keyed).children)
+                .collect()
+        })
+        .unwrap_or_default()
 }

@@ -135,6 +135,10 @@ impl<K: Hash + Eq, V> KeyedAccess<K> for std::collections::HashMap<K, V> {
     }
 }
 
+/// The path segment of a row whose key is not in its collection. No row
+/// has it: what is read below such a row cannot reach a sibling row's path.
+pub(crate) const ABSENT_KEY: StorePathSegment = StorePathSegment(usize::MAX);
+
 /// Provides access to a subfield that contains some kind of keyed collection.
 #[derive(Debug)]
 pub struct KeyedSubfield<Inner, Prev, K, T>
@@ -145,6 +149,7 @@ where
     defined_at: &'static Location<'static>,
     path_segment: StorePathSegment,
     inner: Inner,
+    is_present: Option<fn(&Prev) -> bool>,
     read: fn(&Prev) -> &T,
     write: fn(&mut Prev) -> &mut T,
     pub(crate) key_fn: for<'a> fn(<T as KeyedIterable>::IterItem<'a>) -> K,
@@ -161,6 +166,7 @@ where
             defined_at: self.defined_at,
             path_segment: self.path_segment,
             inner: self.inner.clone(),
+            is_present: self.is_present,
             read: self.read,
             write: self.write,
             key_fn: self.key_fn,
@@ -193,10 +199,29 @@ where
             defined_at: Location::caller(),
             inner,
             path_segment,
+            is_present: None,
             read,
             write,
             key_fn,
         }
+    }
+
+    /// Creates an enum variant's keyed field. The predicate and projections
+    /// must describe the same variant. The predicate is checked under the
+    /// guard, so the variant cannot change between checking and projecting.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn new_variant(
+        inner: Inner,
+        path_segment: StorePathSegment,
+        key_fn: for<'a> fn(<T as KeyedIterable>::IterItem<'a>) -> K,
+        is_present: fn(&Prev) -> bool,
+        read: fn(&Prev) -> &T,
+        write: fn(&mut Prev) -> &mut T,
+    ) -> Self {
+        let mut field = Self::new(inner, path_segment, key_fn, read, write);
+        field.is_present = Some(is_present);
+        field
     }
 }
 
@@ -237,12 +262,24 @@ where
 
     fn reader(&self) -> Option<Self::Reader> {
         let inner = self.inner.reader()?;
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&inner))
+        {
+            return None;
+        }
         Some(Mapped::new_with_guard(inner, self.read))
     }
 
     fn writer(&self) -> Option<Self::Writer> {
         let mut parent = self.inner.writer()?;
         parent.untrack();
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&parent))
+        {
+            return None;
+        }
         let triggers = self.triggers_for_current_path();
         let guard = WriteGuard::new(triggers, parent);
         Some(MappedMut::new(guard, self.read, self.write))
@@ -284,26 +321,6 @@ where
         self.reader()
             .map(|r| r.deref().into_iter().map(|n| (self.key_fn)(n)).collect())
             .unwrap_or_default()
-    }
-
-    pub(crate) fn path_at_key(
-        &self,
-        base_path: &StorePath,
-        key: &K,
-    ) -> Option<StorePath> {
-        let keys = self.keys();
-        let keys = keys.as_ref()?;
-        let segment = keys
-            .with_field_keys(
-                base_path.clone(),
-                |keys| (keys.get(key), vec![]),
-                || self.latest_keys(),
-            )
-            .flatten()
-            .map(|(_, idx)| idx)?;
-        let mut path = base_path.clone();
-        path.push(segment);
-        Some(path)
     }
 }
 
@@ -686,6 +703,9 @@ where
     >;
 
     fn path(&self) -> impl IntoIterator<Item = StorePathSegment> {
+        // a write of an ancestor (a whole `set`) leaves the cached keys
+        // behind: refresh them first, as a read does
+        _ = self.resolve_index();
         let inner = self.inner.path().into_iter().collect::<StorePath>();
         let keys = self
             .inner
@@ -698,26 +718,23 @@ where
                 || self.inner.latest_keys(),
             )
             .flatten()
-            .map(|(path, _)| path);
-        inner.into_iter().chain(this)
+            .map(|(path, _)| path)
+            // an absent key still takes a segment of its own: without one,
+            // a field below it would share its path with a sibling row
+            .unwrap_or(ABSENT_KEY);
+        inner.into_iter().chain(iter::once(this))
     }
 
     fn path_unkeyed(&self) -> impl IntoIterator<Item = StorePathSegment> {
         let inner =
             self.inner.path_unkeyed().into_iter().collect::<StorePath>();
-        let keys = self
-            .inner
-            .keys()
-            .expect("using keys on a store with no keys");
-        let this = keys
-            .with_field_keys(
-                inner.clone(),
-                |keys| (keys.get(&self.key), vec![]),
-                || self.inner.latest_keys(),
-            )
-            .flatten()
-            .map(|(_, idx)| StorePathSegment(idx));
-        inner.into_iter().chain(this)
+        // the row's current index, from keys refreshed if they are stale
+        // (the key map is addressed by the keyed path, not this one)
+        let this = self
+            .resolve_index()
+            .map(StorePathSegment)
+            .unwrap_or(ABSENT_KEY);
+        inner.into_iter().chain(iter::once(this))
     }
 
     fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {
