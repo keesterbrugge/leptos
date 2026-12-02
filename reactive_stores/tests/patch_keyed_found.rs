@@ -5,7 +5,7 @@ use reactive_graph::{
     effect::Effect,
     graph::untrack,
     owner::Owner,
-    traits::{Get, GetUntracked, Set, With},
+    traits::{Get, GetUntracked, Set, With, Write},
 };
 use reactive_stores::{Patch, Store, StoreField, StoreFieldIterator};
 use std::{
@@ -544,4 +544,27 @@ fn an_old_variant_payload_handle_reads_as_absent() {
     assert!(payload.note().try_get().is_none());
     assert_eq!(rows.into_iter().count(), 0);
     assert!(rows.at_key(1).text().try_get().is_none());
+}
+
+
+#[tokio::test]
+async fn a_rejected_write_to_an_inactive_variant_does_not_notify_readers() {
+    _ = Executor::init_tokio();
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(TwoScreens::First(list(&[(1, 10)])));
+    let old = store.first_0().unwrap();
+    store.patch(TwoScreens::Second(list(&[(2, 20)])));
+
+    let reads = Arc::new(Mutex::new(0));
+    Effect::new_sync({
+        let reads = reads.clone();
+        move |_| store.with(|_| *reads.lock().unwrap() += 1)
+    });
+    settle().await;
+    assert_eq!(*reads.lock().unwrap(), 1);
+
+    assert!(old.try_write().is_none());
+    settle().await;
+    assert_eq!(*reads.lock().unwrap(), 1);
 }
