@@ -32,6 +32,23 @@ where
     inner: ArenaItem<ArcField<T>, S>,
 }
 
+impl<T: Clone + Send + Sync + 'static> Field<T> {
+    /// Creates a field under the current owner that retains its last
+    /// successfully read value while its source is unavailable.
+    ///
+    /// Use this for a mounted row that may read again between a removal
+    /// and owner cleanup. The source is sampled when this field is created
+    /// and on each successful read. Writes still target the live field and
+    /// fail if the source is unavailable.
+    #[track_caller]
+    pub fn retaining_last_value(self) -> Self {
+        self.inner
+            .try_get_value()
+            .map(|inner| Self::from(inner.retaining_last_value()))
+            .unwrap_or(self)
+    }
+}
+
 impl<T, S> Debug for Field<T, S>
 where
     T: 'static,

@@ -19,13 +19,13 @@
 //! The simulated view mounts rows as `<For>` does, an arm per enum
 //! variant, and per row: a narrow reader of its own value (with the handle
 //! taken when the row was mounted), and some of: a whole-store reader, a
-//! sibling-field reader, a parent-row reader. Each list also has a keyed
+//! sibling-field reader, a parent-row reader. Mounted row readers retain
+//! their last value until cleanup. Each list also has a keyed
 //! iterating reader and an unkeyed (`iter_unkeyed`) iterating reader.
 //!
 //! Invariants checked after every step, for any shape:
-//! 1. no panic; the documented "accessed an enum field that is no longer
-//!    matched" panic is counted apart;
-//! 2. no reader runs while its row's key is absent;
+//! 1. no panic, including reads during variant changes;
+//! 2. no mounted reader loses its retained value, including across batches;
 //! 3. every live read (mounted rows, iterating readers, fresh `at_key`
 //!    reads) equals the same path in the model;
 //! 4. a handle taken before the step resolves to its own key's row, which
@@ -49,7 +49,7 @@ use reactive_graph::{
     traits::{Get, GetUntracked, Set, Update, With},
 };
 #[allow(unused_imports)]
-use reactive_stores::{Patch, Store, StoreField, StoreFieldIterator};
+use reactive_stores::{Field, Patch, Store, StoreField, StoreFieldIterator};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -58,7 +58,6 @@ use std::{
 };
 
 const KEYS: u32 = 4;
-const VARIANT_GONE: &str = "accessed an enum field that is no longer matched";
 
 /// A row's place in a shape: which list, and its key (with the parent's
 /// key folded in for a nested list).
@@ -67,8 +66,6 @@ type Slot = (&'static str, u32);
 #[derive(Default)]
 struct Seen {
     bad: Vec<String>,
-    variant_gone: u32,
-    cross_write: u32,
     /// mounted rows and what their narrow reader last read
     mounted: HashMap<Slot, Option<u32>>,
     /// mounted rows' extra readers, by row
@@ -79,9 +76,6 @@ struct Seen {
     iterated: HashMap<(&'static str, u32, &'static str), Vec<u32>>,
     /// readers that ran with their row's key absent, since the last step
     absent: Vec<(Slot, &'static str)>,
-    /// row readers that panicked other than with `VARIANT_GONE`, since the
-    /// last step: classified like `absent`, by what the step did
-    row_panics: Vec<(Slot, &'static str, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -93,25 +87,7 @@ impl Rec {
     }
     fn panicked(&self, what: &str, payload: Box<dyn std::any::Any + Send>) {
         let text = message(&payload);
-        let mut seen = self.0.lock().unwrap();
-        if text.contains(VARIANT_GONE) {
-            seen.variant_gone += 1;
-        } else {
-            seen.bad.push(format!("{what} panicked: {text}"));
-        }
-    }
-    /// A row reader's panic. A read through a payload handle of a variant
-    /// that no longer matches reports the field as absent, and `get` on an
-    /// absent field panics with the generic disposed-value message: that
-    /// case is told apart by the step, as an absent read is.
-    fn row_panicked(&self, slot: Slot, kind: &'static str, payload: Box<dyn std::any::Any + Send>) {
-        let text = message(&payload);
-        let mut seen = self.0.lock().unwrap();
-        if text.contains(VARIANT_GONE) {
-            seen.variant_gone += 1;
-        } else {
-            seen.row_panics.push((slot, kind, text));
-        }
+        self.bad(format!("{what} panicked: {text}"));
     }
     fn absent(&self, slot: Slot, kind: &'static str) {
         self.0.lock().unwrap().absent.push((slot, kind));
@@ -171,13 +147,18 @@ macro_rules! mount_row {
         let slot: Slot = $slot;
         let rec: Rec = $rec.clone();
         rec.0.lock().unwrap().mounted.insert(slot, None);
-        let narrow = $handle.clone();
-        $owner.with(|| {
+        let field = $owner.with(|| {
+            let source = $handle.clone().$field();
+            #[cfg(not(pt_no_variant_keys))]
+            let field = Field::<u32>::from(source).retaining_last_value();
+            #[cfg(pt_no_variant_keys)]
+            let field = source;
+            let narrow = field;
             let rec = rec.clone();
             Effect::new_sync(move |_| {
                 rec.ran(slot, "narrow");
-                match catch_unwind(AssertUnwindSafe(|| narrow.$field().try_get())) {
-                    Err(p) => rec.row_panicked(slot, "narrow", p),
+                match catch_unwind(AssertUnwindSafe(|| narrow.try_get())) {
+                    Err(p) => rec.panicked(&format!("{slot:?} narrow reader"), p),
                     Ok(None) => rec.absent(slot, "narrow"),
                     Ok(Some(value)) => {
                         if let Some(last) = rec.0.lock().unwrap().mounted.get_mut(&slot) {
@@ -186,19 +167,20 @@ macro_rules! mount_row {
                     }
                 }
             });
+            field
         });
         let mask = extras_for($seed, slot);
         let extras = $owner.child();
         extras.with(|| {
             if mask & 1 != 0 {
                 let rec = rec.clone();
-                let own = $handle.clone();
+                let own = field;
                 Effect::new_sync(move |_| {
                     match catch_unwind(AssertUnwindSafe(|| {
                         store.with(|_| ());
-                        own.$field().try_get()
+                        own.try_get()
                     })) {
-                        Err(p) => rec.row_panicked(slot, "whole-store", p),
+                        Err(p) => rec.panicked(&format!("{slot:?} whole-store reader"), p),
                         Ok(None) => rec.absent(slot, "whole-store"),
                         Ok(Some(_)) => {}
                     }
@@ -206,15 +188,15 @@ macro_rules! mount_row {
             }
             if mask & 2 != 0 {
                 let rec = rec.clone();
-                let own = $handle.clone();
+                let own = field;
                 let sibling = $sibling;
                 Effect::new_sync(move |_| {
                     rec.ran(slot, "sibling");
                     match catch_unwind(AssertUnwindSafe(|| {
                         sibling();
-                        own.$field().try_get_untracked()
+                        own.try_get_untracked()
                     })) {
-                        Err(p) => rec.row_panicked(slot, "sibling", p),
+                        Err(p) => rec.panicked(&format!("{slot:?} sibling reader"), p),
                         Ok(None) => rec.absent(slot, "sibling"),
                         Ok(Some(_)) => {}
                     }
@@ -222,15 +204,15 @@ macro_rules! mount_row {
             }
             if mask & 4 != 0 {
                 let rec = rec.clone();
-                let own = $handle.clone();
+                let own = field;
                 let parent = $parent;
                 Effect::new_sync(move |_| {
                     rec.ran(slot, "parent");
                     match catch_unwind(AssertUnwindSafe(|| {
                         parent();
-                        own.$field().try_get_untracked()
+                        own.try_get_untracked()
                     })) {
-                        Err(p) => rec.row_panicked(slot, "parent", p),
+                        Err(p) => rec.panicked(&format!("{slot:?} parent reader"), p),
                         Ok(None) => rec.absent(slot, "parent"),
                         Ok(Some(_)) => {}
                     }
@@ -657,10 +639,6 @@ macro_rules! page_model {
 #[derive(Debug, Default)]
 struct Outcome {
     bad: Vec<String>,
-    variant_gone: u32,
-    /// readers woken by one write of a batch that ran after a later write
-    /// of the same batch removed their row
-    cross_write: u32,
     loud: Vec<String>,
 }
 
@@ -719,9 +697,6 @@ where
             for (slot, kind) in std::mem::take(&mut seen.absent) {
                 seen.bad.push(format!("mount: {slot:?} {kind} reader ran with its key absent"));
             }
-            for (slot, kind, text) in std::mem::take(&mut seen.row_panics) {
-                seen.bad.push(format!("mount: {slot:?} {kind} reader panicked: {text}"));
-            }
         }
         let mut model = first.clone();
         let mut loud = Vec::new();
@@ -742,36 +717,10 @@ where
             let want = model.expected();
             {
                 let mut seen = rec.0.lock().unwrap();
-                for (slot, kind, text) in std::mem::take(&mut seen.row_panics) {
-                    let (was, now) = (before.variant_of(&slot), model.variant_of(&slot));
-                    if was.is_some() && now.is_some() && was != now
-                        && text.contains("has already been disposed")
-                    {
-                        // a read of a payload handle of an arm whose variant
-                        // changed, before its arm was dropped: the documented
-                        // case, now reported as absent rather than by the
-                        // projection's panic
-                        seen.variant_gone += 1;
-                    } else {
-                        seen.bad.push(format!("step {step} {op:?}: {slot:?} {kind} reader panicked: {text}"));
-                    }
-                }
                 for (slot, kind) in std::mem::take(&mut seen.absent) {
-                    let (was, now) = (before.variant_of(&slot), model.variant_of(&slot));
-                    if was.is_some() && now.is_some() && was != now {
-                        // a row of an arm whose variant changed, read before
-                        // its arm was dropped: the documented case
-                        seen.variant_gone += 1;
-                    } else if G::writes(op) > 1 {
-                        // woken by an earlier write of the batch, run after a
-                        // later one removed its row: effects run in the order
-                        // they were woken, across writes
-                        seen.cross_write += 1;
-                    } else {
-                        seen.bad.push(format!(
-                            "step {step} {op:?}: {slot:?} {kind} reader ran with its key absent"
-                        ));
-                    }
+                    seen.bad.push(format!(
+                        "step {step} {op:?}: {slot:?} {kind} reader lost its retained value"
+                    ));
                 }
                 let seen = seen;
                 let mounted: BTreeMap<Slot, Option<u32>> =
@@ -830,8 +779,6 @@ where
         let mut seen = rec.0.lock().unwrap();
         let outcome = Outcome {
             bad: std::mem::take(&mut seen.bad),
-            variant_gone: seen.variant_gone,
-            cross_write: seen.cross_write,
             loud,
         };
         drop(seen);
@@ -1476,25 +1423,25 @@ proptest! {
     #[test]
     fn page_list_first_correct(seed: u64, first in g_page(), ops in prop::collection::vec(page_op(), 1..6)) {
         let out = page_list_first::run(seed, &first, &ops);
-        prop_assert!(out.bad.is_empty(), "{:#?} (variant-gone: {}, cross-write: {})", out.bad, out.variant_gone, out.cross_write);
+        prop_assert!(out.bad.is_empty(), "{:#?}", out.bad);
     }
 
     #[test]
     fn page_sibling_first_correct(seed: u64, first in g_page(), ops in prop::collection::vec(page_op(), 1..6)) {
         let out = page_sibling_first::run(seed, &first, &ops);
-        prop_assert!(out.bad.is_empty(), "{:#?} (variant-gone: {}, cross-write: {})", out.bad, out.variant_gone, out.cross_write);
+        prop_assert!(out.bad.is_empty(), "{:#?}", out.bad);
     }
 
     #[test]
     fn shop_list_first_correct(seed: u64, first in g_shop(), ops in prop::collection::vec(shop_op(), 1..6)) {
         let out = shop_list_first::run(seed, &first, &ops);
-        prop_assert!(out.bad.is_empty(), "{:#?} (variant-gone: {}, cross-write: {})", out.bad, out.variant_gone, out.cross_write);
+        prop_assert!(out.bad.is_empty(), "{:#?}", out.bad);
     }
 
     #[test]
     fn shop_sibling_first_correct(seed: u64, first in g_shop(), ops in prop::collection::vec(shop_op(), 1..6)) {
         let out = shop_sibling_first::run(seed, &first, &ops);
-        prop_assert!(out.bad.is_empty(), "{:#?} (variant-gone: {}, cross-write: {})", out.bad, out.variant_gone, out.cross_write);
+        prop_assert!(out.bad.is_empty(), "{:#?}", out.bad);
     }
 
     #[test]
@@ -1538,5 +1485,5 @@ fn a_cart_opened_after_its_saved_lines_changed_drops_them() {
         }),
     ];
     let out = shop_sibling_first::run(0, &first, &ops);
-    assert!(out.bad.is_empty(), "{:#?} (variant-gone: {})", out.bad, out.variant_gone);
+    assert!(out.bad.is_empty(), "{:#?}", out.bad);
 }
