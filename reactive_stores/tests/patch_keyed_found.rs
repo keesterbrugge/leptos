@@ -545,3 +545,30 @@ fn an_old_variant_payload_handle_reads_as_absent() {
     assert_eq!(rows.into_iter().count(), 0);
     assert!(rows.at_key(1).text().try_get().is_none());
 }
+
+/// A write through a handle to a variant that no longer matches is refused,
+/// and wakes no reader.
+#[tokio::test]
+async fn a_refused_write_through_an_old_variant_handle_wakes_no_reader() {
+    _ = Executor::init_tokio();
+    let owner = Owner::new();
+    owner.set();
+    let store = Store::new(TwoScreens::First(list(&[(1, 10)])));
+    let payload = store.first_0().unwrap();
+    store.patch(TwoScreens::Second(list(&[(2, 20)])));
+    let runs = Arc::new(Mutex::new(0));
+    {
+        let runs = runs.clone();
+        Effect::new_sync(move |_| {
+            store.with(|_| ());
+            *runs.lock().unwrap() += 1;
+        });
+    }
+    settle().await;
+    assert_eq!(*runs.lock().unwrap(), 1);
+
+    payload.note().set(5);
+    settle().await;
+
+    assert_eq!(*runs.lock().unwrap(), 1, "a refused write woke a reader");
+}

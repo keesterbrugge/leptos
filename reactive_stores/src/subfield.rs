@@ -124,7 +124,10 @@ where
 
     fn reader(&self) -> Option<Self::Reader> {
         let inner = self.inner.reader()?;
-        if self.is_present.is_some_and(|is_present| !is_present(&inner)) {
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&inner))
+        {
             return None;
         }
         Some(Mapped::new_with_guard(inner, self.read))
@@ -132,15 +135,19 @@ where
 
     fn writer(&self) -> Option<Self::Writer> {
         let mut parent = self.inner.writer()?;
-        if self.is_present.is_some_and(|is_present| !is_present(&parent)) {
-            return None;
-        }
 
         // we will manually include all the parent and ancestor `children` triggers
         // in triggers_for_current_path() below. we want to untrack the parent writer
         // so that it doesn't notify on the parent's `this` trigger, which would notify our
-        // siblings too
+        // siblings too. untracking first also keeps a refused write below from
+        // notifying when `parent` is dropped
         parent.untrack();
+        if self
+            .is_present
+            .is_some_and(|is_present| !is_present(&parent))
+        {
+            return None;
+        }
         let triggers = self.triggers_for_current_path();
         let guard = WriteGuard::new(triggers, parent);
         Some(MappedMut::new(guard, self.read, self.write))
