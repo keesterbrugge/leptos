@@ -19,6 +19,67 @@ use std::{
     sync::Arc,
 };
 
+trait ErasedStoreField<T: 'static>: Send + Sync {
+    fn path(&self) -> StorePath;
+    fn path_unkeyed(&self) -> StorePath;
+    fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger;
+    fn get_trigger_unkeyed(&self, path: StorePath) -> StoreFieldTrigger;
+    fn reader(&self) -> Option<StoreFieldReader<T>>;
+    fn writer(&self) -> Option<StoreFieldWriter<T>>;
+    fn keys(&self) -> Option<KeyMap>;
+    fn track_field(&self);
+    fn notify(&self);
+    fn is_disposed(&self) -> bool;
+}
+
+impl<F, T> ErasedStoreField<T> for F
+where
+    T: 'static,
+    F: StoreField<Value = T> + Notify + IsDisposed + Send + Sync + 'static,
+    F::Reader: 'static,
+    F::Writer: 'static,
+{
+    fn path(&self) -> StorePath {
+        StoreField::path(self).into_iter().collect()
+    }
+
+    fn path_unkeyed(&self) -> StorePath {
+        StoreField::path_unkeyed(self).into_iter().collect()
+    }
+
+    fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {
+        StoreField::get_trigger(self, path)
+    }
+
+    fn get_trigger_unkeyed(&self, path: StorePath) -> StoreFieldTrigger {
+        StoreField::get_trigger_unkeyed(self, path)
+    }
+
+    fn reader(&self) -> Option<StoreFieldReader<T>> {
+        StoreField::reader(self).map(StoreFieldReader::new)
+    }
+
+    fn writer(&self) -> Option<StoreFieldWriter<T>> {
+        StoreField::writer(self).map(StoreFieldWriter::new)
+    }
+
+    fn keys(&self) -> Option<KeyMap> {
+        StoreField::keys(self)
+    }
+
+    fn track_field(&self) {
+        StoreField::track_field(self);
+    }
+
+    fn notify(&self) {
+        Notify::notify(self);
+    }
+
+    fn is_disposed(&self) -> bool {
+        IsDisposed::is_disposed(self)
+    }
+}
+
 /// Reference-counted access to a single field of type `T`.
 ///
 /// This can be used to erase the chain of field-accessors, to make it easier to pass this into
@@ -29,18 +90,7 @@ where
 {
     #[cfg(any(debug_assertions, leptos_debuginfo))]
     defined_at: &'static Location<'static>,
-    path: Arc<dyn Fn() -> StorePath + Send + Sync>,
-    path_unkeyed: Arc<dyn Fn() -> StorePath + Send + Sync>,
-    get_trigger: Arc<dyn Fn(StorePath) -> StoreFieldTrigger + Send + Sync>,
-    get_trigger_unkeyed:
-        Arc<dyn Fn(StorePath) -> StoreFieldTrigger + Send + Sync>,
-    read: Arc<dyn Fn() -> Option<StoreFieldReader<T>> + Send + Sync>,
-    pub(crate) write:
-        Arc<dyn Fn() -> Option<StoreFieldWriter<T>> + Send + Sync>,
-    keys: Arc<dyn Fn() -> Option<KeyMap> + Send + Sync>,
-    track_field: Arc<dyn Fn() + Send + Sync>,
-    notify: Arc<dyn Fn() + Send + Sync>,
-    is_disposed: Arc<dyn Fn() -> bool + Send + Sync>,
+    inner: Arc<dyn ErasedStoreField<T>>,
 }
 
 impl<T> Debug for ArcField<T>
@@ -105,36 +155,40 @@ impl<T> StoreField for ArcField<T> {
     type Writer = StoreFieldWriter<T>;
 
     fn get_trigger(&self, path: StorePath) -> StoreFieldTrigger {
-        (self.get_trigger)(path)
+        self.inner.get_trigger(path)
     }
 
     fn get_trigger_unkeyed(&self, path: StorePath) -> StoreFieldTrigger {
-        (self.get_trigger_unkeyed)(path)
+        self.inner.get_trigger_unkeyed(path)
     }
 
     fn path(&self) -> impl IntoIterator<Item = StorePathSegment> {
-        (self.path)()
+        self.inner.path()
     }
 
     fn path_unkeyed(&self) -> impl IntoIterator<Item = StorePathSegment> {
-        (self.path_unkeyed)()
+        self.inner.path_unkeyed()
     }
 
     fn reader(&self) -> Option<Self::Reader> {
-        (self.read)()
+        self.inner.reader()
     }
 
     fn writer(&self) -> Option<Self::Writer> {
-        (self.write)()
+        self.inner.writer()
     }
 
     fn keys(&self) -> Option<KeyMap> {
-        (self.keys)()
+        self.inner.keys()
+    }
+
+    fn track_field(&self) {
+        self.inner.track_field();
     }
 }
 
 impl<T: 'static> ArcField<T> {
-    /// Erases `value` into the closures stored by `ArcField`.
+    /// Erases `value` behind a single trait object stored by `ArcField`.
     ///
     /// Every `From` conversion below delegates here, so the conversion site's
     /// caller location is captured once and all conversions erase the field in
@@ -142,56 +196,14 @@ impl<T: 'static> ArcField<T> {
     #[track_caller]
     fn from_field<F>(value: F) -> Self
     where
-        F: StoreField<Value = T>
-            + Clone
-            + Notify
-            + IsDisposed
-            + Send
-            + Sync
-            + 'static,
+        F: StoreField<Value = T> + Notify + IsDisposed + Send + Sync + 'static,
         F::Reader: 'static,
         F::Writer: 'static,
     {
         Self {
             #[cfg(any(debug_assertions, leptos_debuginfo))]
             defined_at: Location::caller(),
-            path: Arc::new({
-                let value = value.clone();
-                move || value.path().into_iter().collect()
-            }),
-            path_unkeyed: Arc::new({
-                let value = value.clone();
-                move || value.path_unkeyed().into_iter().collect()
-            }),
-            get_trigger: Arc::new({
-                let value = value.clone();
-                move |path| value.get_trigger(path)
-            }),
-            get_trigger_unkeyed: Arc::new({
-                let value = value.clone();
-                move |path| value.get_trigger_unkeyed(path)
-            }),
-            read: Arc::new({
-                let value = value.clone();
-                move || value.reader().map(StoreFieldReader::new)
-            }),
-            write: Arc::new({
-                let value = value.clone();
-                move || value.writer().map(StoreFieldWriter::new)
-            }),
-            keys: Arc::new({
-                let value = value.clone();
-                move || value.keys()
-            }),
-            track_field: Arc::new({
-                let value = value.clone();
-                move || value.track_field()
-            }),
-            notify: Arc::new({
-                let value = value.clone();
-                move || value.notify()
-            }),
-            is_disposed: Arc::new(move || value.is_disposed()),
+            inner: Arc::new(value),
         }
     }
 }
@@ -278,16 +290,7 @@ impl<T> Clone for ArcField<T> {
         Self {
             #[cfg(any(debug_assertions, leptos_debuginfo))]
             defined_at: self.defined_at,
-            path: self.path.clone(),
-            path_unkeyed: self.path_unkeyed.clone(),
-            get_trigger: Arc::clone(&self.get_trigger),
-            get_trigger_unkeyed: Arc::clone(&self.get_trigger_unkeyed),
-            read: Arc::clone(&self.read),
-            write: Arc::clone(&self.write),
-            keys: Arc::clone(&self.keys),
-            track_field: Arc::clone(&self.track_field),
-            notify: Arc::clone(&self.notify),
-            is_disposed: Arc::clone(&self.is_disposed),
+            inner: Arc::clone(&self.inner),
         }
     }
 }
@@ -307,13 +310,13 @@ impl<T> DefinedAt for ArcField<T> {
 
 impl<T> Notify for ArcField<T> {
     fn notify(&self) {
-        (self.notify)()
+        self.inner.notify();
     }
 }
 
 impl<T> Track for ArcField<T> {
     fn track(&self) {
-        (self.track_field)();
+        self.inner.track_field();
     }
 }
 
@@ -321,7 +324,7 @@ impl<T> ReadUntracked for ArcField<T> {
     type Value = StoreFieldReader<T>;
 
     fn try_read_untracked(&self) -> Option<Self::Value> {
-        (self.read)()
+        self.inner.reader()
     }
 }
 
@@ -329,13 +332,13 @@ impl<T> Write for ArcField<T> {
     type Value = T;
 
     fn try_write(&self) -> Option<impl UntrackableGuard<Target = Self::Value>> {
-        (self.write)()
+        self.inner.writer()
     }
 
     fn try_write_untracked(
         &self,
     ) -> Option<impl DerefMut<Target = Self::Value>> {
-        let mut guard = (self.write)()?;
+        let mut guard = self.inner.writer()?;
         guard.untrack();
         Some(guard)
     }
@@ -343,7 +346,7 @@ impl<T> Write for ArcField<T> {
 
 impl<T> IsDisposed for ArcField<T> {
     fn is_disposed(&self) -> bool {
-        (self.is_disposed)()
+        self.inner.is_disposed()
     }
 }
 
