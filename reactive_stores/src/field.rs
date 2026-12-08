@@ -278,14 +278,14 @@ where
     type Value = T;
 
     fn try_write(&self) -> Option<impl UntrackableGuard<Target = Self::Value>> {
-        self.inner.try_get_value().and_then(|inner| (inner.write)())
+        self.inner.try_get_value().and_then(|inner| inner.writer())
     }
 
     fn try_write_untracked(
         &self,
     ) -> Option<impl DerefMut<Target = Self::Value>> {
         self.inner.try_get_value().and_then(|inner| {
-            let mut guard = (inner.write)()?;
+            let mut guard = inner.writer()?;
             guard.untrack();
             Some(guard)
         })
