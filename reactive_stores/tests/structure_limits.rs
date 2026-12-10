@@ -91,8 +91,6 @@ fn after_filter_then(
 
 // A disposer that reads the list with get() instead of iterating.
 #[test]
-#[ignore = "fails here and on #5063: only keyed iteration tracks the structure \
-            trigger"]
 fn plain_get_disposer_after_filter_then_root_set() {
     let last =
         after_filter_then(Disposer::PlainGet, false, |s| s.set(page(vec![2])));
@@ -153,7 +151,10 @@ fn remove_row_with_nested_list(
         let row = row.clone();
         move |_| {
             rerun_outer.get();
-            if !store.group().rows().into_iter().any(|r| r.key() == 1) {
+            let contains_row = Owner::new().with(|| {
+                store.group().rows().into_iter().any(|r| r.key() == 1)
+            });
+            if !contains_row {
                 row.cleanup()
             }
         }

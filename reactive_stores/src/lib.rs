@@ -241,7 +241,8 @@
 
 use or_poisoned::OrPoisoned;
 use reactive_graph::{
-    owner::{ArenaItem, LocalStorage, Owner, Storage, SyncStorage},
+    graph::Observer,
+    owner::{ArenaItem, LocalStorage, Storage, SyncStorage},
     signal::{
         ArcTrigger,
         guards::{Plain, ReadGuard, WriteGuard},
@@ -454,35 +455,37 @@ pub struct KeyMap(
     Map<StorePath, Box<dyn Any + Send + Sync>>,
     /// Map index -> key
     Map<(StorePath, usize), StorePathSegment>,
-    /// (Keyed list path, owner depth) -> trigger tracked by keyed iteration
+    /// (Keyed list path, owner depth) -> trigger tracked by direct collection reads
     Map<(StorePath, usize), ArcTrigger>,
 );
 
 impl KeyMap {
-    fn structure_trigger(&self, path: StorePath) -> ArcTrigger {
-        // A list can render inside a row of another list over the same path
-        // or an unrelated path. Order their notifications by owner depth.
-        let mut depth = 0;
-        let mut owner = Owner::current();
-        while let Some(current) = owner {
-            depth += 1;
-            owner = current.parent();
+    fn track_structure(&self, path: StorePath) {
+        if let Some(depth) = Observer::owner_depth() {
+            let trigger = self
+                .2
+                .write()
+                .unwrap()
+                .entry((path, depth))
+                .or_default()
+                .clone();
+            trigger.track();
         }
-        self.2
-            .write()
-            .unwrap()
-            .entry((path, depth))
-            .or_default()
-            .clone()
     }
 
     fn structure_triggers_under(&self, path: &StorePath) -> Vec<ArcTrigger> {
-        let map = self.2.read().unwrap();
-        let mut found: Vec<_> = map
-            .iter()
-            .filter(|((list_path, _), _)| list_path.starts_with(path))
-            .map(|((_, depth), trigger)| (*depth, trigger.clone()))
-            .collect();
+        let mut map = self.2.write().unwrap();
+        let mut found = Vec::new();
+        map.retain(|(list_path, depth), trigger| {
+            if trigger.can_prune() {
+                false
+            } else {
+                if list_path.starts_with(path) {
+                    found.push((*depth, trigger.clone()));
+                }
+                true
+            }
+        });
         found.sort_unstable_by_key(|(depth, _)| *depth);
         found.into_iter().map(|(_, trigger)| trigger).collect()
     }
@@ -946,6 +949,33 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[tokio::test]
+    async fn structure_registry_prunes_disposed_subscribers() {
+        use crate::{KeyMap, StorePath};
+        use reactive_graph::{effect::RenderEffect, owner::Owner};
+
+        _ = any_spawner::Executor::init_tokio();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let keys = KeyMap::default();
+                let path = StorePath::default();
+                let owner = Owner::new();
+                let effect = owner.with(|| {
+                    let keys = keys.clone();
+                    RenderEffect::new(move |_| {
+                        keys.track_structure(StorePath::default());
+                    })
+                });
+                assert_eq!(keys.structure_triggers_under(&path).len(), 1);
+
+                drop(effect);
+                tokio::task::yield_now().await;
+                assert!(keys.structure_triggers_under(&path).is_empty());
+                assert!(keys.2.read().unwrap().is_empty());
+            })
+            .await;
+    }
 
     pub async fn tick() {
         tokio::time::sleep(std::time::Duration::from_micros(1)).await;

@@ -255,6 +255,9 @@ where
 
     fn track_field(&self) {
         let mut full_path = self.path().into_iter().collect::<StorePath>();
+        if let Some(keys) = self.keys() {
+            keys.track_structure(full_path.clone());
+        }
         let trigger = self.get_trigger(self.path().into_iter().collect());
         trigger.this.track();
         trigger.children.track();
@@ -939,11 +942,6 @@ where
         // reactively track changes to this field
         self.update_keys();
         self.track_field();
-        // PROTOTYPE: only keyed iteration tracks the structure trigger
-        if let Some(keys) = self.keys() {
-            keys.structure_trigger(self.path().into_iter().collect())
-                .track();
-        }
 
         // get the current length of the field by accessing slice
         let reader = self.reader();

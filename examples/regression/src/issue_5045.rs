@@ -35,6 +35,7 @@ pub fn Routes5045() -> impl MatchNestedRoutes + Clone {
             <Route path=path!("own-row") view=|| view! { <List5045 whole_store=false/> }/>
             <Route path=path!("two-lists") view=TwoLists5045/>
             <Route path=path!("filtered") view=Filtered5045/>
+            <Route path=path!("nested") view=Nested5045/>
         </ParentRoute>
     }
     .into_inner()
@@ -47,6 +48,7 @@ fn Links5045() -> impl IntoView {
         <a href="/5045/own-row">"own row"</a>
         <a href="/5045/two-lists">"two lists"</a>
         <a href="/5045/filtered">"filtered"</a>
+        <a href="/5045/nested">"nested"</a>
         <Outlet/>
     }
 }
@@ -234,4 +236,43 @@ fn GroupRow5045(
     };
 
     view! { <li id=format!("group-{id}")>{text}</li> }
+}
+
+// An outer <For> over `group.rows`; inside each row, an inner <For> over the
+// shallower `other` whose `each` reads the outer row.
+#[component]
+fn Nested5045() -> impl IntoView {
+    let store = Store::new(two_lists(&[1, 2], &[1, 2]));
+    let stale_reads = RwSignal::new(0);
+
+    view! {
+        <button id="remove-group-1" on:click=move |_| store.set(two_lists(&[1, 2], &[2]))>
+            "remove row 1 from group"
+        </button>
+        <p id="stale-reads">{stale_reads}</p>
+        <ul>
+            <For each=move || store.group().rows() key=|row| row.id().get() let:row>
+                {
+                    let row: Field<Row5045> = row.into();
+                    let id = row.id().get_untracked();
+                    view! {
+                        <li id=format!("group-{id}")>
+                            <For
+                                each=move || {
+                                    if row.label().try_get().is_none() {
+                                        *stale_reads.write() += 1;
+                                    }
+                                    store.other()
+                                }
+                                key=|other| other.id().get()
+                                let:other
+                            >
+                                <span>{move || other.label().get()}</span>
+                            </For>
+                        </li>
+                    }
+                }
+            </For>
+        </ul>
+    }
 }

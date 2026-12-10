@@ -150,24 +150,15 @@ impl Owner {
 
     /// Creates a new `Owner` and registers it as a child of the current `Owner`, if there is one.
     pub fn new() -> Self {
-        #[cfg(not(feature = "hydration"))]
-        let parent = OWNER.with(|o| {
-            o.borrow()
-                .as_ref()
-                .and_then(|o| o.upgrade())
-                .map(|o| Arc::downgrade(&o.inner))
-        });
+        let current = Self::current();
+        let parent = current.as_ref().map(|owner| Arc::downgrade(&owner.inner));
+        let depth = current.as_ref().map_or(0, |owner| owner.depth() + 1);
         #[cfg(feature = "hydration")]
-        let (parent, shared_context) = OWNER
-            .with(|o| {
-                o.borrow().as_ref().and_then(|o| o.upgrade()).map(|o| {
-                    (Some(Arc::downgrade(&o.inner)), o.shared_context.clone())
-                })
-            })
-            .unwrap_or((None, None));
+        let shared_context = current.and_then(|owner| owner.shared_context);
         let this = Self {
             inner: Arc::new(RwLock::new(OwnerInner {
                 parent: parent.clone(),
+                depth,
                 nodes: Default::default(),
                 contexts: Default::default(),
                 cleanups: Default::default(),
@@ -202,6 +193,7 @@ impl Owner {
         let this = Self {
             inner: Arc::new(RwLock::new(OwnerInner {
                 parent: None,
+                depth: 0,
                 nodes: Default::default(),
                 contexts: Default::default(),
                 cleanups: Default::default(),
@@ -215,6 +207,11 @@ impl Owner {
         };
         this.set();
         this
+    }
+
+    /// Returns the owner's depth at creation, with root owners at depth zero.
+    pub(crate) fn depth(&self) -> usize {
+        self.inner.read().or_poisoned().depth
     }
 
     /// Returns the parent of this `Owner`, if any.
@@ -246,6 +243,7 @@ impl Owner {
         let child = Self {
             inner: Arc::new(RwLock::new(OwnerInner {
                 parent,
+                depth: inner.depth + 1,
                 nodes: Default::default(),
                 contexts: Default::default(),
                 cleanups: Default::default(),
@@ -320,6 +318,7 @@ impl Owner {
         Some(Owner {
             inner: Arc::new(RwLock::new(OwnerInner {
                 parent: Some(Arc::downgrade(&self.inner)),
+                depth: inner.depth + 1,
                 nodes,
                 contexts: Default::default(),
                 cleanups: Default::default(),
@@ -628,6 +627,7 @@ pub fn on_cleanup(fun: impl FnOnce() + Send + Sync + 'static) {
 #[derive(Default)]
 pub(crate) struct OwnerInner {
     pub parent: Option<Weak<RwLock<OwnerInner>>>,
+    depth: usize,
     nodes: Vec<NodeId>,
     pub contexts: FxHashMap<TypeId, Box<dyn Any + Send + Sync>>,
     pub cleanups: Vec<Box<dyn FnOnce() + Send + Sync>>,
@@ -764,6 +764,18 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn owner_depth_survives_a_dropped_ancestor() {
+        let root = Owner::default();
+        let parent = root.child();
+        let child = parent.with(Owner::new);
+        drop(parent);
+
+        assert!(child.parent().is_none());
+        assert_eq!(child.depth(), 2);
+        assert_eq!(child.child().depth(), 3);
+    }
 
     // A long-lived owner under which many values are allocated and immediately
     // disposed must not accumulate dead `NodeId`s: `register` prunes disposed
