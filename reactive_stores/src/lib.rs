@@ -454,9 +454,34 @@ pub struct KeyMap(
     Map<StorePath, Box<dyn Any + Send + Sync>>,
     /// Map index -> key
     Map<(StorePath, usize), StorePathSegment>,
+    /// PROTOTYPE: keyed list path -> trigger tracked only by keyed iteration
+    Map<StorePath, ArcTrigger>,
 );
 
 impl KeyMap {
+    /// PROTOTYPE: the structure trigger of the keyed list at `path`.
+    #[doc(hidden)]
+    pub fn structure_trigger(&self, path: StorePath) -> ArcTrigger {
+        self.2.write().unwrap().entry(path).or_default().clone()
+    }
+
+    /// PROTOTYPE: structure triggers of keyed lists at or below `path`,
+    /// outermost first.
+    #[doc(hidden)]
+    pub fn structure_triggers_under(
+        &self,
+        path: &StorePath,
+    ) -> Vec<ArcTrigger> {
+        let map = self.2.read().unwrap();
+        let mut found: Vec<_> = map
+            .iter()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(p, t)| (p.len(), t.clone()))
+            .collect();
+        found.sort_by_key(|(len, _)| *len);
+        found.into_iter().map(|(_, t)| t).collect()
+    }
+
     /// Transforms the keys related to the field identified by `path`.
     ///
     /// # Arguments
@@ -696,6 +721,10 @@ impl<T: 'static> Track for ArcStore<T> {
 
 impl<T: 'static> Notify for ArcStore<T> {
     fn notify(&self) {
+        // PROTOTYPE: every keyed list's structure trigger first
+        for t in self.keys.structure_triggers_under(&StorePath::default()) {
+            t.notify();
+        }
         let trigger = self.get_trigger(self.path().into_iter().collect());
         trigger.this.notify();
         trigger.children.notify();

@@ -939,6 +939,11 @@ where
         // reactively track changes to this field
         self.update_keys();
         self.track_field();
+        // PROTOTYPE: only keyed iteration tracks the structure trigger
+        if let Some(keys) = self.keys() {
+            keys.structure_trigger(self.path().into_iter().collect())
+                .track();
+        }
 
         // get the current length of the field by accessing slice
         let reader = self.reader();

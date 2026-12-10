@@ -34,6 +34,7 @@ pub fn Routes5045() -> impl MatchNestedRoutes + Clone {
             <Route path=path!("") view=|| view! { <List5045 whole_store=true/> }/>
             <Route path=path!("own-row") view=|| view! { <List5045 whole_store=false/> }/>
             <Route path=path!("two-lists") view=TwoLists5045/>
+            <Route path=path!("filtered") view=Filtered5045/>
         </ParentRoute>
     }
     .into_inner()
@@ -45,6 +46,7 @@ fn Links5045() -> impl IntoView {
         <a href="/5045">"whole store"</a>
         <a href="/5045/own-row">"own row"</a>
         <a href="/5045/two-lists">"two lists"</a>
+        <a href="/5045/filtered">"filtered"</a>
         <Outlet/>
     }
 }
@@ -97,6 +99,42 @@ fn RowView5045(
     };
 
     view! { <li id=format!("row-{id}")>{text}</li> }
+}
+
+// The list's `each` also reads a filter signal. Bumping it reruns the list
+// alone; its rows' effects do not rerun.
+#[component]
+fn Filtered5045() -> impl IntoView {
+    let store = Store::new(Page5045 {
+        rows: vec![row(1), row(2)],
+    });
+    let stale_reads = RwSignal::new(0);
+    let filter = RwSignal::new(0);
+
+    view! {
+        <button id="bump-filter" on:click=move |_| *filter.write() += 1>
+            "bump filter"
+        </button>
+        <button
+            id="remove-1"
+            on:click=move |_| store.update(|page| page.rows.retain(|row| row.id != 1))
+        >
+            "remove row 1"
+        </button>
+        <p id="stale-reads">{stale_reads}</p>
+        <ul>
+            <For
+                each=move || {
+                    filter.track();
+                    store.rows()
+                }
+                key=|row| row.id().get()
+                let:row
+            >
+                <RowView5045 store row whole_store=false stale_reads/>
+            </For>
+        </ul>
+    }
 }
 
 #[derive(Store, Clone)]

@@ -68,7 +68,14 @@ pub trait StoreField: Sized {
 
     /// Returns triggers for this field, and all parent fields.
     fn triggers_for_current_path(&self) -> Vec<ArcTrigger> {
-        self.triggers_for_path(self.path().into_iter().collect())
+        let path: StorePath = self.path().into_iter().collect();
+        // PROTOTYPE: structure triggers of keyed lists at or below first
+        let mut triggers = self
+            .keys()
+            .map(|keys| keys.structure_triggers_under(&path))
+            .unwrap_or_default();
+        triggers.extend(self.triggers_for_path(path));
+        triggers
     }
 
     /// Returns triggers for the field at the given path, and all parent fields
