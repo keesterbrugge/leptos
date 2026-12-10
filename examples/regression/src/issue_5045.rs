@@ -101,19 +101,19 @@ fn RowView5045(
     view! { <li id=format!("row-{id}")>{text}</li> }
 }
 
-// The list's `each` also reads a filter signal. Bumping it reruns the list
-// alone; its rows' effects do not rerun.
+// Request a rerun through a signal read only by the list.
 #[component]
 fn Filtered5045() -> impl IntoView {
     let store = Store::new(Page5045 {
         rows: vec![row(1), row(2)],
     });
     let stale_reads = RwSignal::new(0);
-    let filter = RwSignal::new(0);
+    let rerun_requested = RwSignal::new(0);
+    let rerun_seen = RwSignal::new(0);
 
     view! {
-        <button id="bump-filter" on:click=move |_| *filter.write() += 1>
-            "bump filter"
+        <button id="rerun-list" on:click=move |_| *rerun_requested.write() += 1>
+            "rerun list"
         </button>
         <button
             id="remove-1"
@@ -121,11 +121,18 @@ fn Filtered5045() -> impl IntoView {
         >
             "remove row 1"
         </button>
+        {move || {
+            let rerun = rerun_seen.get();
+            (rerun > 0).then(|| view! { <p id="list-reruns">{rerun}</p> })
+        }}
         <p id="stale-reads">{stale_reads}</p>
         <ul>
             <For
                 each=move || {
-                    filter.track();
+                    let request = rerun_requested.get();
+                    if request != rerun_seen.get_untracked() {
+                        rerun_seen.set(request);
+                    }
                     store.rows()
                 }
                 key=|row| row.id().get()

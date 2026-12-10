@@ -125,19 +125,34 @@ fn keyed_patch_after_filter() {
 // `other` (a shallower list) and reads its own row. The view nests `other`
 // inside `group.rows`; the data does not.
 #[test]
-#[ignore = "fails here, passes on #5063: structure triggers fire by data \
-            depth, so the inner list over `other` runs before the list that \
-            owns it"]
 fn view_nests_a_shallower_list_inside_a_row() {
+    remove_row_with_nested_list(false, |store| {
+        assert_eq!(store.other().into_iter().count(), 1);
+    });
+}
+
+#[test]
+fn view_nests_a_list_over_the_same_path_inside_a_row() {
+    remove_row_with_nested_list(true, |store| {
+        assert!(store.group().rows().into_iter().count() > 0);
+    });
+}
+
+fn remove_row_with_nested_list(
+    rerun: bool,
+    iterate_inner: impl Fn(Store<Page>) + 'static,
+) {
     _ = Executor::init_futures_executor();
     let owner = Owner::new();
     owner.set();
     let store = Store::new(page(vec![1, 2]));
 
+    let rerun_outer = RwSignal::new(false);
     let row = owner.child();
     Effect::new({
         let row = row.clone();
         move |_| {
+            rerun_outer.get();
             if !store.group().rows().into_iter().any(|r| r.key() == 1) {
                 row.cleanup()
             }
@@ -146,15 +161,19 @@ fn view_nests_a_shallower_list_inside_a_row() {
     let last = Rc::new(Cell::new(None));
     row.with(|| {
         let last = last.clone();
-        // an inner list over `other`, inside row 1, that reads row 1
         Effect::new(move |_| {
-            let _ = store.other().into_iter().count();
+            iterate_inner(store);
             last.set(Some(store.group().rows().at_key(1).try_get()));
         })
     });
     Executor::poll_local();
     assert_eq!(last.get(), Some(Some(1)), "mounted");
 
+    // Reinsert the outer subscriber behind the inner one if they share a trigger.
+    if rerun {
+        rerun_outer.set(true);
+        Executor::poll_local();
+    }
     store.set(page(vec![2]));
     Executor::poll_local();
     assert_eq!(last.get(), Some(Some(1)));

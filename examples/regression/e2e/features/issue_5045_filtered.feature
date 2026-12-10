@@ -20,8 +20,8 @@ Feature: A removed row's reader after its list reran alone
 		When I select the link filtered
 		And I wait 2000ms
 		Then I see row-1 has the text one
-		When I click the button bump-filter
-		And I wait 100ms
+		When I click the button rerun-list
+		Then I see list-reruns has the text 1
 		When I click the button remove-1
 		And I wait 100ms
 		Then I see the page source contains id="row-1" 0 times
