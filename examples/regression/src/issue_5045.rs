@@ -34,6 +34,8 @@ pub fn Routes5045() -> impl MatchNestedRoutes + Clone {
             <Route path=path!("") view=|| view! { <List5045 whole_store=true/> }/>
             <Route path=path!("own-row") view=|| view! { <List5045 whole_store=false/> }/>
             <Route path=path!("two-lists") view=TwoLists5045/>
+            <Route path=path!("filtered") view=Filtered5045/>
+            <Route path=path!("nested") view=Nested5045/>
         </ParentRoute>
     }
     .into_inner()
@@ -45,6 +47,8 @@ fn Links5045() -> impl IntoView {
         <a href="/5045">"whole store"</a>
         <a href="/5045/own-row">"own row"</a>
         <a href="/5045/two-lists">"two lists"</a>
+        <a href="/5045/filtered">"filtered"</a>
+        <a href="/5045/nested">"nested"</a>
         <Outlet/>
     }
 }
@@ -97,6 +101,49 @@ fn RowView5045(
     };
 
     view! { <li id=format!("row-{id}")>{text}</li> }
+}
+
+// Request a rerun through a signal read only by the list.
+#[component]
+fn Filtered5045() -> impl IntoView {
+    let store = Store::new(Page5045 {
+        rows: vec![row(1), row(2)],
+    });
+    let stale_reads = RwSignal::new(0);
+    let rerun_requested = RwSignal::new(0);
+    let rerun_seen = RwSignal::new(0);
+
+    view! {
+        <button id="rerun-list" on:click=move |_| *rerun_requested.write() += 1>
+            "rerun list"
+        </button>
+        <button
+            id="remove-1"
+            on:click=move |_| store.update(|page| page.rows.retain(|row| row.id != 1))
+        >
+            "remove row 1"
+        </button>
+        {move || {
+            let rerun = rerun_seen.get();
+            (rerun > 0).then(|| view! { <p id="list-reruns">{rerun}</p> })
+        }}
+        <p id="stale-reads">{stale_reads}</p>
+        <ul>
+            <For
+                each=move || {
+                    let request = rerun_requested.get();
+                    if request != rerun_seen.get_untracked() {
+                        rerun_seen.set(request);
+                    }
+                    store.rows()
+                }
+                key=|row| row.id().get()
+                let:row
+            >
+                <RowView5045 store row whole_store=false stale_reads/>
+            </For>
+        </ul>
+    }
 }
 
 #[derive(Store, Clone)]
@@ -189,4 +236,43 @@ fn GroupRow5045(
     };
 
     view! { <li id=format!("group-{id}")>{text}</li> }
+}
+
+// An outer <For> over `group.rows`; inside each row, an inner <For> over the
+// shallower `other` whose `each` reads the outer row.
+#[component]
+fn Nested5045() -> impl IntoView {
+    let store = Store::new(two_lists(&[1, 2], &[1, 2]));
+    let stale_reads = RwSignal::new(0);
+
+    view! {
+        <button id="remove-group-1" on:click=move |_| store.set(two_lists(&[1, 2], &[2]))>
+            "remove row 1 from group"
+        </button>
+        <p id="stale-reads">{stale_reads}</p>
+        <ul>
+            <For each=move || store.group().rows() key=|row| row.id().get() let:row>
+                {
+                    let row: Field<Row5045> = row.into();
+                    let id = row.id().get_untracked();
+                    view! {
+                        <li id=format!("group-{id}")>
+                            <For
+                                each=move || {
+                                    if row.label().try_get().is_none() {
+                                        *stale_reads.write() += 1;
+                                    }
+                                    store.other()
+                                }
+                                key=|other| other.id().get()
+                                let:other
+                            >
+                                <span>{move || other.label().get()}</span>
+                            </For>
+                        </li>
+                    }
+                }
+            </For>
+        </ul>
+    }
 }

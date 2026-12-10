@@ -255,6 +255,9 @@ where
 
     fn track_field(&self) {
         let mut full_path = self.path().into_iter().collect::<StorePath>();
+        if let Some(keys) = self.keys() {
+            keys.track_structure(full_path.clone());
+        }
         let trigger = self.get_trigger(self.path().into_iter().collect());
         trigger.this.track();
         trigger.children.track();

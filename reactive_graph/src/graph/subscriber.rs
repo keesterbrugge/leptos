@@ -1,6 +1,7 @@
 use super::{AnySource, node::ReactiveNode};
 #[cfg(debug_assertions)]
 use crate::diagnostics::SpecialNonReactiveZone;
+use crate::owner::Owner;
 use core::{fmt::Debug, hash::Hash};
 use std::{cell::RefCell, mem, sync::Weak};
 
@@ -12,6 +13,7 @@ thread_local! {
 struct ObserverState {
     subscriber: AnySubscriber,
     untracked: bool,
+    owner_depth: usize,
 }
 
 /// The current reactive observer.
@@ -22,11 +24,11 @@ struct ObserverState {
 pub struct Observer;
 
 #[derive(Debug)]
-struct SetObserverOnDrop(Option<AnySubscriber>);
+struct SetObserverOnDrop(Option<ObserverState>);
 
 impl Drop for SetObserverOnDrop {
     fn drop(&mut self) {
-        Observer::set(self.0.take());
+        OBSERVER.with_borrow_mut(|obs| *obs = self.0.take());
     }
 }
 
@@ -50,50 +52,31 @@ impl Observer {
         })
     }
 
+    /// Returns the owner depth captured when the current tracked observer was installed.
+    #[doc(hidden)]
+    pub fn owner_depth() -> Option<usize> {
+        OBSERVER.with_borrow(|obs| {
+            obs.as_ref()
+                .filter(|obs| !obs.untracked)
+                .map(|obs| obs.owner_depth)
+        })
+    }
+
     fn take() -> SetObserverOnDrop {
-        SetObserverOnDrop(
-            OBSERVER.with_borrow_mut(Option::take).map(|o| o.subscriber),
-        )
+        SetObserverOnDrop(OBSERVER.with_borrow_mut(Option::take))
     }
 
-    fn set(observer: Option<AnySubscriber>) {
-        OBSERVER.with_borrow_mut(|o| {
-            *o = observer.map(|subscriber| ObserverState {
-                subscriber,
-                untracked: false,
-            })
+    fn replace(
+        observer: Option<AnySubscriber>,
+        untracked: bool,
+    ) -> SetObserverOnDrop {
+        let next = observer.map(|subscriber| ObserverState {
+            subscriber,
+            untracked,
+            owner_depth: Owner::current().map_or(0, |owner| owner.depth()),
         });
-    }
-
-    fn replace(observer: Option<AnySubscriber>) -> SetObserverOnDrop {
         SetObserverOnDrop(
-            OBSERVER
-                .with_borrow_mut(|o| {
-                    mem::replace(
-                        o,
-                        observer.map(|subscriber| ObserverState {
-                            subscriber,
-                            untracked: false,
-                        }),
-                    )
-                })
-                .map(|o| o.subscriber),
-        )
-    }
-
-    fn replace_untracked(observer: Option<AnySubscriber>) -> SetObserverOnDrop {
-        SetObserverOnDrop(
-            OBSERVER
-                .with_borrow_mut(|o| {
-                    mem::replace(
-                        o,
-                        observer.map(|subscriber| ObserverState {
-                            subscriber,
-                            untracked: true,
-                        }),
-                    )
-                })
-                .map(|o| o.subscriber),
+            OBSERVER.with_borrow_mut(|obs| mem::replace(obs, next)),
         )
     }
 }
@@ -221,28 +204,28 @@ pub trait WithObserver {
 
 impl WithObserver for AnySubscriber {
     fn with_observer<T>(&self, fun: impl FnOnce() -> T) -> T {
-        let _prev = Observer::replace(Some(self.clone()));
+        let _prev = Observer::replace(Some(self.clone()), false);
         fun()
     }
 
     fn with_observer_untracked<T>(&self, fun: impl FnOnce() -> T) -> T {
         #[cfg(debug_assertions)]
         let _guard = SpecialNonReactiveZone::enter();
-        let _prev = Observer::replace_untracked(Some(self.clone()));
+        let _prev = Observer::replace(Some(self.clone()), true);
         fun()
     }
 }
 
 impl WithObserver for Option<AnySubscriber> {
     fn with_observer<T>(&self, fun: impl FnOnce() -> T) -> T {
-        let _prev = Observer::replace(self.clone());
+        let _prev = Observer::replace(self.clone(), false);
         fun()
     }
 
     fn with_observer_untracked<T>(&self, fun: impl FnOnce() -> T) -> T {
         #[cfg(debug_assertions)]
         let _guard = SpecialNonReactiveZone::enter();
-        let _prev = Observer::replace_untracked(self.clone());
+        let _prev = Observer::replace(self.clone(), true);
         fun()
     }
 }
