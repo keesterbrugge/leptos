@@ -237,11 +237,10 @@ where
 
     #[track_caller]
     fn track_field(&self) {
-        let path = self.path().into_iter().collect::<StorePath>();
-        if let Some(keys) = self.keys() {
-            keys.track_structure(path.clone());
-        }
-        crate::store_field::track_path(self, path);
+        crate::store_field::track_path(
+            self,
+            reactive_graph::graph::Observer::effect_depth(),
+        );
     }
 
     fn reader(&self) -> Option<Self::Reader> {
@@ -445,7 +444,7 @@ where
 {
     fn notify(&self) {
         let trigger = self.get_trigger(self.path().into_iter().collect());
-        trigger.this.notify();
+        trigger.notify_direct();
         trigger.children.notify();
     }
 }
@@ -799,7 +798,7 @@ where
 {
     fn notify(&self) {
         let trigger = self.get_trigger(self.path().into_iter().collect());
-        trigger.this.notify();
+        trigger.notify_direct();
         trigger.children.notify();
     }
 }

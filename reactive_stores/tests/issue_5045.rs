@@ -6,7 +6,14 @@ use reactive_graph::{
     traits::{Get, Set, With},
 };
 use reactive_stores::Store;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 #[derive(Clone, Store)]
 struct Page {
@@ -21,15 +28,39 @@ struct Group {
     rows: Vec<u32>,
 }
 
+fn page(rows: Vec<u32>) -> Page {
+    Page {
+        other: vec![9],
+        group: Group { rows },
+    }
+}
+
+fn remove_at_root(store: Store<Page>) {
+    store.set(page(vec![2]));
+}
+
+fn rerun(_: Store<Page>, signal: RwSignal<bool>) {
+    signal.set(true);
+}
+
+fn read_root(store: Store<Page>) {
+    store.with(|_| ());
+}
+
+fn iterates(store: Store<Page>) -> bool {
+    store.group().rows().into_iter().any(|item| item.key() == 1)
+}
+
 #[test]
 fn replace_root_with_whole_store_reader() {
-    check(|store| store.with(|_| ()), |_, _| {}, remove_at_root);
+    check(iterates, read_root, |_, _| {}, remove_at_root);
 }
 
 #[test]
 fn row_reads_another_keyed_list() {
     check(
-        |store| store.other().with(|_| ()),
+        iterates,
+        |s| s.other().with(|_| ()),
         |_, _| {},
         remove_at_root,
     );
@@ -38,8 +69,9 @@ fn row_reads_another_keyed_list() {
 #[test]
 fn nested_list_reads_a_shallower_path() {
     check(
-        |store| {
-            let _ = store.other().into_iter().count();
+        iterates,
+        |s| {
+            let _ = s.other().into_iter().count();
         },
         |_, _| {},
         remove_at_root,
@@ -49,10 +81,11 @@ fn nested_list_reads_a_shallower_path() {
 #[test]
 fn nested_list_reads_the_same_path_after_outer_rerun() {
     check(
-        |store| {
-            let _ = store.group().rows().into_iter().count();
+        iterates,
+        |s| {
+            let _ = s.group().rows().into_iter().count();
         },
-        |_, rerun| rerun.set(true),
+        rerun,
         remove_at_root,
     );
 }
@@ -60,52 +93,48 @@ fn nested_list_reads_the_same_path_after_outer_rerun() {
 #[test]
 fn replace_parent_field() {
     check(
-        |store| store.with(|_| ()),
+        iterates,
+        read_root,
         |_, _| {},
-        |store| {
-            store.group().set(Group { rows: vec![2] });
-        },
+        |s| s.group().set(Group { rows: vec![2] }),
     );
 }
 
 #[test]
 fn rerun_list_then_replace_root() {
-    check(|_| {}, |_, rerun| rerun.set(true), remove_at_root);
+    check(iterates, |_| {}, rerun, remove_at_root);
 }
 
 #[test]
 fn patch_list_then_replace_root() {
     check(
+        iterates,
         |_| {},
-        |store, _| {
-            store.group().rows().patch(vec![1, 2, 3]);
-        },
+        |s, _| s.group().rows().patch(vec![1, 2, 3]),
         remove_at_root,
     );
 }
 
-fn remove_at_root(store: Store<Page>) {
-    store.set(Page {
-        other: vec![9],
-        group: Group { rows: vec![2] },
-    });
+#[test]
+fn direct_list_read_then_replace_root() {
+    check(
+        |s| s.group().rows().get().contains(&1),
+        |_| {},
+        rerun,
+        remove_at_root,
+    );
 }
 
 // As in <For>, the list cleans up the row owner when key 1 disappears.
-// A reader inside that owner must never observe the missing key.
 fn check(
+    contains_row: impl Fn(Store<Page>) -> bool + 'static,
     read_extra: impl Fn(Store<Page>) + 'static,
     before: impl FnOnce(Store<Page>, RwSignal<bool>),
     remove: impl FnOnce(Store<Page>),
 ) {
     _ = Executor::init_futures_executor();
     let owner = Owner::new();
-    let store = owner.with(|| {
-        Store::new(Page {
-            other: vec![9],
-            group: Group { rows: vec![1, 2] },
-        })
-    });
+    let store = owner.with(|| Store::new(page(vec![1, 2])));
     let rerun = owner.with(|| RwSignal::new(false));
     let row = owner.child();
 
@@ -113,53 +142,64 @@ fn check(
         let row = row.clone();
         Effect::new(move |_| {
             rerun.get();
-            if !store.group().rows().into_iter().any(|item| item.key() == 1) {
+            if !contains_row(store) {
                 row.cleanup();
             }
         });
     });
 
-    let seen = Rc::new(Cell::new(None));
+    let runs = Rc::new(Cell::new(0));
     row.with(|| {
-        let seen = seen.clone();
+        let runs = runs.clone();
         Effect::new(move |_| {
             read_extra(store);
-            seen.set(Some(store.group().rows().at_key(1).try_get()));
+            runs.set(runs.get() + 1);
+            assert_eq!(store.group().rows().at_key(1).try_get(), Some(1));
         });
     });
 
     Executor::poll_local();
     before(store, rerun);
     Executor::poll_local();
-    assert_eq!(seen.get(), Some(Some(1)));
+    assert_eq!(runs.get(), 1);
 
     remove(store);
     Executor::poll_local();
-    assert_eq!(seen.get(), Some(Some(1)), "removed row reader ran");
+    assert_eq!(runs.get(), 1, "removed row reader ran");
 }
 
 #[test]
 fn immediate_collection_reader_runs_once_per_root_write() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     let owner = Owner::new();
-    owner.with(|| {
-        let store = Store::new(Page {
-            other: vec![9],
-            group: Group { rows: vec![1, 2] },
-        });
-        let runs = Arc::new(AtomicUsize::new(0));
-        let _effect = ImmediateEffect::new({
-            let runs = runs.clone();
-            move || {
-                store.group().rows().with(|_| ());
-                runs.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
-        remove_at_root(store);
-        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    let store = owner.with(|| Store::new(page(vec![1, 2])));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _effect = ImmediateEffect::new({
+        let runs = runs.clone();
+        move || {
+            store.group().rows().with(|_| ());
+            runs.fetch_add(1, Ordering::Relaxed);
+        }
     });
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    remove_at_root(store);
+    assert_eq!(runs.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn sibling_write_does_not_rerun_list() {
+    _ = Executor::init_futures_executor();
+    let owner = Owner::new();
+    let store = owner.with(|| Store::new(page(vec![1, 2])));
+    let runs = Rc::new(Cell::new(0));
+    owner.with(|| {
+        let runs = runs.clone();
+        Effect::new(move |_| {
+            store.group().rows().with(|_| ());
+            runs.set(runs.get() + 1);
+        });
+    });
+    Executor::poll_local();
+    store.other().set(vec![8]);
+    Executor::poll_local();
+    assert_eq!(runs.get(), 1);
 }

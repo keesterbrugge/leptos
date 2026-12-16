@@ -49,7 +49,7 @@ pub trait StoreField: Sized {
     /// writes to siblings).
     #[track_caller]
     fn track_field(&self) {
-        track_path(self, self.path().into_iter().collect());
+        track_path(self, None);
     }
 
     /// Returns a read guard to access this field.
@@ -66,14 +66,7 @@ pub trait StoreField: Sized {
 
     /// Returns triggers for this field, and all parent fields.
     fn triggers_for_current_path(&self) -> Vec<ArcTrigger> {
-        let path: StorePath = self.path().into_iter().collect();
-        // Queue keyed collections before readers of their rows or ancestors.
-        let mut triggers = self
-            .keys()
-            .map(|keys| keys.structure_triggers_under(&path))
-            .unwrap_or_default();
-        triggers.extend(self.triggers_for_path(path));
-        triggers
+        self.triggers_for_path(self.path().into_iter().collect())
     }
 
     /// Returns triggers for the field at the given path, and all parent fields
@@ -100,6 +93,7 @@ pub trait StoreField: Sized {
         // where it's really important that any effects that subscribe to .is_some() run before effects
         // that subscribe to the inner value, so that the inner effect can be canceled if the outer switches to `None`
         // (see https://github.com/leptos-rs/leptos/issues/3704)
+        triggers.extend(trigger.collection_triggers().into_iter().rev());
         triggers.reverse();
 
         triggers
@@ -120,6 +114,7 @@ pub trait StoreField: Sized {
             let inner = self.get_trigger_unkeyed(full_path.clone());
             triggers.push(inner.children.clone());
         }
+        triggers.extend(trigger.collection_triggers().into_iter().rev());
         triggers.reverse();
 
         triggers
@@ -127,9 +122,13 @@ pub trait StoreField: Sized {
 }
 
 #[track_caller]
-pub(crate) fn track_path(field: &impl StoreField, mut full_path: StorePath) {
+pub(crate) fn track_path(
+    field: &impl StoreField,
+    collection_depth: Option<usize>,
+) {
+    let mut full_path = field.path().into_iter().collect::<StorePath>();
     let trigger = field.get_trigger(full_path.clone());
-    trigger.this.track();
+    trigger.track_direct(collection_depth);
     trigger.children.track();
 
     // tracks `this` for all ancestors: i.e., it will track any change that is made
@@ -139,7 +138,7 @@ pub(crate) fn track_path(field: &impl StoreField, mut full_path: StorePath) {
     while !full_path.is_empty() {
         full_path.pop();
         let inner = field.get_trigger(full_path.clone());
-        inner.this.track();
+        inner.track_direct(collection_depth);
     }
 }
 

@@ -169,7 +169,7 @@ where
 {
     fn notify(&self) {
         let trigger = self.get_trigger(self.path().into_iter().collect());
-        trigger.this.notify();
+        trigger.notify_direct();
     }
 }
 
