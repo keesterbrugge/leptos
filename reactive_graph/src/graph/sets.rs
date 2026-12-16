@@ -92,6 +92,12 @@ impl SubscriberSet {
         self.0.shift_remove(subscriber);
     }
 
+    pub(crate) fn has_live_subscribers(&self) -> bool {
+        self.0
+            .iter()
+            .any(|subscriber| subscriber.1.strong_count() > 0)
+    }
+
     pub fn take(&mut self) -> FxIndexSet<AnySubscriber> {
         mem::take(&mut self.0)
     }

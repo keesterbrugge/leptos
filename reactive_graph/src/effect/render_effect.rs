@@ -149,6 +149,7 @@ where
             let (observer, rx) = channel();
             let owner = Owner::new();
             let inner = Arc::new(RwLock::new(EffectInner {
+                owner_depth: owner.depth(),
                 dirty: false,
                 observer,
                 sources: SourceSet::new(),
@@ -256,6 +257,7 @@ where
             let (observer, rx) = channel();
             let owner = Owner::new();
             let inner = Arc::new(RwLock::new(EffectInner {
+                owner_depth: owner.depth(),
                 dirty: false,
                 observer,
                 sources: SourceSet::new(),
@@ -350,6 +352,7 @@ where
             let value = Arc::new(RwLock::new(None::<T>));
             let owner = Owner::new();
             let inner = Arc::new(RwLock::new(EffectInner {
+                owner_depth: owner.depth(),
                 dirty: false,
                 observer,
                 sources: SourceSet::new(),

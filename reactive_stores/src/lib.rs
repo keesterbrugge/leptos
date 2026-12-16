@@ -241,6 +241,7 @@
 
 use or_poisoned::OrPoisoned;
 use reactive_graph::{
+    graph::Observer,
     owner::{ArenaItem, LocalStorage, Storage, SyncStorage},
     signal::{
         ArcTrigger,
@@ -454,9 +455,43 @@ pub struct KeyMap(
     Map<StorePath, Box<dyn Any + Send + Sync>>,
     /// Map index -> key
     Map<(StorePath, usize), StorePathSegment>,
+    /// (Keyed list path, owner depth) -> trigger tracked by direct collection reads
+    Map<(StorePath, usize), ArcTrigger>,
 );
 
 impl KeyMap {
+    fn track_structure(&self, path: StorePath) {
+        if let Some(depth) = Observer::effect_depth() {
+            let trigger = self
+                .2
+                .write()
+                .unwrap()
+                .entry((path, depth))
+                .or_default()
+                .clone();
+            trigger.track();
+        }
+    }
+
+    fn structure_triggers_under(&self, path: &StorePath) -> Vec<ArcTrigger> {
+        let mut map = self.2.write().unwrap();
+        let mut found = Vec::new();
+        map.retain(|(list_path, depth), trigger| {
+            if trigger.can_prune() {
+                false
+            } else {
+                if list_path.starts_with(path) {
+                    found.push((*depth, trigger.clone()));
+                }
+                true
+            }
+        });
+        // An inner list may use a shallower store path than its enclosing list.
+        // Notify the outer observer first so it can dispose removed row owners.
+        found.sort_unstable_by_key(|(depth, _)| *depth);
+        found.into_iter().map(|(_, trigger)| trigger).collect()
+    }
+
     /// Transforms the keys related to the field identified by `path`.
     ///
     /// # Arguments
@@ -673,8 +708,10 @@ where
     type Value = T;
 
     fn try_write(&self) -> Option<impl UntrackableGuard<Target = Self::Value>> {
-        self.writer()
-            .map(|writer| WriteGuard::new(self.clone(), writer))
+        self.writer().map(|mut writer| {
+            writer.untrack();
+            WriteGuard::new(self.clone(), writer)
+        })
     }
 
     fn try_write_untracked(
@@ -694,6 +731,9 @@ impl<T: 'static> Track for ArcStore<T> {
 
 impl<T: 'static> Notify for ArcStore<T> {
     fn notify(&self) {
+        self.keys
+            .structure_triggers_under(&StorePath::default())
+            .notify();
         let trigger = self.get_trigger(self.path().into_iter().collect());
         trigger.this.notify();
         trigger.children.notify();
@@ -845,7 +885,10 @@ where
     type Value = T;
 
     fn try_write(&self) -> Option<impl UntrackableGuard<Target = Self::Value>> {
-        self.writer().map(|writer| WriteGuard::new(*self, writer))
+        self.writer().map(|mut writer| {
+            writer.untrack();
+            WriteGuard::new(*self, writer)
+        })
     }
 
     fn try_write_untracked(
@@ -907,6 +950,33 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[tokio::test]
+    async fn structure_registry_prunes_disposed_subscribers() {
+        use crate::{KeyMap, StorePath};
+        use reactive_graph::{effect::RenderEffect, owner::Owner};
+
+        _ = any_spawner::Executor::init_tokio();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let keys = KeyMap::default();
+                let path = StorePath::default();
+                let owner = Owner::new();
+                let effect = owner.with(|| {
+                    let keys = keys.clone();
+                    RenderEffect::new(move |_| {
+                        keys.track_structure(StorePath::default());
+                    })
+                });
+                assert_eq!(keys.structure_triggers_under(&path).len(), 1);
+
+                drop(effect);
+                tokio::task::yield_now().await;
+                assert!(keys.structure_triggers_under(&path).is_empty());
+                assert!(keys.2.read().unwrap().is_empty());
+            })
+            .await;
+    }
 
     pub async fn tick() {
         tokio::time::sleep(std::time::Duration::from_micros(1)).await;

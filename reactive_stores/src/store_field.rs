@@ -49,20 +49,7 @@ pub trait StoreField: Sized {
     /// writes to siblings).
     #[track_caller]
     fn track_field(&self) {
-        let mut full_path = self.path().into_iter().collect::<StorePath>();
-        let trigger = self.get_trigger(full_path.clone());
-        trigger.this.track();
-        trigger.children.track();
-
-        // tracks `this` for all ancestors: i.e., it will track any change that is made
-        // directly to one of its ancestors, but not a change made to a *child* of an ancestor
-        // (which would end up with every subfield tracking its own siblings, because they are
-        // children of its parent)
-        while !full_path.is_empty() {
-            full_path.pop();
-            let inner = self.get_trigger(full_path.clone());
-            inner.this.track();
-        }
+        track_path(self, self.path().into_iter().collect());
     }
 
     /// Returns a read guard to access this field.
@@ -79,7 +66,14 @@ pub trait StoreField: Sized {
 
     /// Returns triggers for this field, and all parent fields.
     fn triggers_for_current_path(&self) -> Vec<ArcTrigger> {
-        self.triggers_for_path(self.path().into_iter().collect())
+        let path: StorePath = self.path().into_iter().collect();
+        // Queue keyed collections before readers of their rows or ancestors.
+        let mut triggers = self
+            .keys()
+            .map(|keys| keys.structure_triggers_under(&path))
+            .unwrap_or_default();
+        triggers.extend(self.triggers_for_path(path));
+        triggers
     }
 
     /// Returns triggers for the field at the given path, and all parent fields
@@ -129,6 +123,23 @@ pub trait StoreField: Sized {
         triggers.reverse();
 
         triggers
+    }
+}
+
+#[track_caller]
+pub(crate) fn track_path(field: &impl StoreField, mut full_path: StorePath) {
+    let trigger = field.get_trigger(full_path.clone());
+    trigger.this.track();
+    trigger.children.track();
+
+    // tracks `this` for all ancestors: i.e., it will track any change that is made
+    // directly to one of its ancestors, but not a change made to a *child* of an ancestor
+    // (which would end up with every subfield tracking its own siblings, because they are
+    // children of its parent)
+    while !full_path.is_empty() {
+        full_path.pop();
+        let inner = field.get_trigger(full_path.clone());
+        inner.this.track();
     }
 }
 

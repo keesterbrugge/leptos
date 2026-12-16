@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock, Weak};
 /// Handles internal subscription logic for effects.
 #[derive(Debug)]
 pub struct EffectInner {
+    pub(crate) owner_depth: usize,
     pub(crate) dirty: bool,
     pub(crate) observer: Sender,
     pub(crate) sources: SourceSet,
@@ -57,6 +58,10 @@ impl ReactiveNode for RwLock<EffectInner> {
 }
 
 impl Subscriber for RwLock<EffectInner> {
+    fn effect_depth(&self) -> Option<usize> {
+        Some(self.read().or_poisoned().owner_depth)
+    }
+
     fn add_source(&self, source: AnySource) {
         self.write().or_poisoned().sources.insert(source);
     }

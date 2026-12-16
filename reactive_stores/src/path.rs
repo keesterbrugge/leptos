@@ -59,6 +59,10 @@ impl StorePath {
         self.0.is_empty()
     }
 
+    pub(crate) fn starts_with(&self, prefix: &StorePath) -> bool {
+        self.0.starts_with(&prefix.0)
+    }
+
     /// Returns the number of elements in the path.
     pub fn len(&self) -> usize {
         self.0.len()

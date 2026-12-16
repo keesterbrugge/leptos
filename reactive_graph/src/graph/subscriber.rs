@@ -44,6 +44,12 @@ impl Observer {
         })
     }
 
+    /// The owner depth of the current queued effect, if any.
+    #[doc(hidden)]
+    pub fn effect_depth() -> Option<usize> {
+        Self::get()?.1.upgrade()?.effect_depth()
+    }
+
     pub(crate) fn is(observer: &AnySubscriber) -> bool {
         OBSERVER.with_borrow(|o| {
             o.as_ref().map(|o| &o.subscriber) == Some(observer)
@@ -150,6 +156,13 @@ pub trait ToAnySubscriber {
 
 /// Any type that can track reactive values (like an effect or a memo).
 pub trait Subscriber: ReactiveNode {
+    /// Queued effects can be notified in owner order. Other subscribers,
+    /// including synchronous effects, use normal notifications only.
+    #[doc(hidden)]
+    fn effect_depth(&self) -> Option<usize> {
+        None
+    }
+
     /// Adds a subscriber to this subscriber's list of dependencies.
     fn add_source(&self, source: AnySource);
 

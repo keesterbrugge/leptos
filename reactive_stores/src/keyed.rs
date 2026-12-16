@@ -235,6 +235,15 @@ where
         self.inner.get_trigger_unkeyed(path)
     }
 
+    #[track_caller]
+    fn track_field(&self) {
+        let path = self.path().into_iter().collect::<StorePath>();
+        if let Some(keys) = self.keys() {
+            keys.track_structure(path.clone());
+        }
+        crate::store_field::track_path(self, path);
+    }
+
     fn reader(&self) -> Option<Self::Reader> {
         let inner = self.inner.reader()?;
         Some(Mapped::new_with_guard(inner, self.read))

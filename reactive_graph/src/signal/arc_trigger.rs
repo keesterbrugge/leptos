@@ -28,6 +28,14 @@ impl ArcTrigger {
             inner: Default::default(),
         }
     }
+
+    /// Returns whether a registry can drop its trigger without losing subscriptions.
+    #[doc(hidden)]
+    pub fn can_prune(&self) -> bool {
+        // Another handle may be about to track the trigger.
+        Arc::strong_count(&self.inner) == 1
+            && !self.inner.read().unwrap().has_live_subscribers()
+    }
 }
 
 impl Default for ArcTrigger {
