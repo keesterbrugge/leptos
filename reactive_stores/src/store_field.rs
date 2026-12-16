@@ -71,54 +71,31 @@ pub trait StoreField: Sized {
 
     /// Returns triggers for the field at the given path, and all parent fields
     fn triggers_for_path(&self, path: StorePath) -> Vec<ArcTrigger> {
-        let trigger = self.get_trigger(path.clone());
-        let mut full_path = path;
-
-        // build a list of triggers, starting with the full path to this node and ending with the root
-        // this will mean that the root is the final item, and this path is first
-        let mut triggers = Vec::with_capacity(full_path.len() + 2);
-        triggers.push(trigger.this.clone());
-        triggers.push(trigger.children.clone());
-        while !full_path.is_empty() {
-            full_path.pop();
-            let inner = self.get_trigger(full_path.clone());
-            triggers.push(inner.children.clone());
-        }
-
-        // when the WriteGuard is dropped, each trigger will be notified, in order
-        // reversing the list will cause the triggers to be notified starting from the root,
-        // then to each child down to this one
-        //
-        // notifying from the root down is important for things like OptionStoreExt::map()/unwrap(),
-        // where it's really important that any effects that subscribe to .is_some() run before effects
-        // that subscribe to the inner value, so that the inner effect can be canceled if the outer switches to `None`
-        // (see https://github.com/leptos-rs/leptos/issues/3704)
-        triggers.extend(trigger.collection_triggers().into_iter().rev());
-        triggers.reverse();
-
-        triggers
+        write_triggers(path, |path| self.get_trigger(path))
     }
 
-    /// Returns triggers for the field at the given path, and all parent fields
+    /// Returns the triggers for a write using unkeyed indices.
     fn triggers_for_path_unkeyed(&self, path: StorePath) -> Vec<ArcTrigger> {
-        // see notes on triggers_for_path() for additional comments on implementation
-
-        let trigger = self.get_trigger_unkeyed(path.clone());
-        let mut full_path = path;
-
-        let mut triggers = Vec::with_capacity(full_path.len() + 2);
-        triggers.push(trigger.this.clone());
-        triggers.push(trigger.children.clone());
-        while !full_path.is_empty() {
-            full_path.pop();
-            let inner = self.get_trigger_unkeyed(full_path.clone());
-            triggers.push(inner.children.clone());
-        }
-        triggers.extend(trigger.collection_triggers().into_iter().rev());
-        triggers.reverse();
-
-        triggers
+        write_triggers(path, |path| self.get_trigger_unkeyed(path))
     }
+}
+
+fn write_triggers(
+    mut path: StorePath,
+    lookup: impl Fn(StorePath) -> StoreFieldTrigger,
+) -> Vec<ArcTrigger> {
+    let field = lookup(path.clone());
+    let mut triggers = field.collection_triggers(path.len() + 2);
+    let first_regular = triggers.len();
+    triggers.push(field.this);
+    triggers.push(field.children);
+    while path.pop().is_some() {
+        triggers.push(lookup(path.clone()).children);
+    }
+    // Keep collection readers in owner order. Notify the remaining readers
+    // root first so an Option can clean up its inner effects (#3704).
+    triggers[first_regular..].reverse();
+    triggers
 }
 
 #[track_caller]
@@ -131,10 +108,7 @@ pub(crate) fn track_path(
     trigger.track_direct(collection_depth);
     trigger.children.track();
 
-    // tracks `this` for all ancestors: i.e., it will track any change that is made
-    // directly to one of its ancestors, but not a change made to a *child* of an ancestor
-    // (which would end up with every subfield tracking its own siblings, because they are
-    // children of its parent)
+    // Track direct ancestor writes only, so sibling changes stay local.
     while !full_path.is_empty() {
         full_path.pop();
         let inner = field.get_trigger(full_path.clone());

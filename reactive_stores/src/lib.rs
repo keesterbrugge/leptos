@@ -321,17 +321,15 @@ impl StoreFieldTrigger {
         trigger.track();
     }
 
-    fn collection_triggers(&self) -> Vec<ArcTrigger> {
-        self.collections
-            .read()
-            .or_poisoned()
-            .values()
-            .cloned()
-            .collect()
+    fn collection_triggers(&self, extra: usize) -> Vec<ArcTrigger> {
+        let collections = self.collections.read().or_poisoned();
+        let mut triggers = Vec::with_capacity(collections.len() + extra);
+        triggers.extend(collections.values().cloned());
+        triggers
     }
 
     fn notify_direct(&self) {
-        self.collection_triggers().notify();
+        self.collection_triggers(0).notify();
         self.this.notify();
     }
 
